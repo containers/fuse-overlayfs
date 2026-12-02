@@ -22,6 +22,7 @@ Requirements:
 Your system needs `libfuse` >= v3.2.1.
 
 * On Fedora: `dnf install fuse3-devel`
+* On openSUSE: `zypper install fuse3-devel`
 * On Ubuntu >= 19.04: `apt install libfuse3-dev`
 
 Also, please note that, when using `fuse-overlayfs` **from a user namespace**
