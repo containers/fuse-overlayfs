@@ -7,6 +7,7 @@ use crate::datasource::StatOverrideMode;
 // Internal xattr prefixes, hidden from userspace.
 pub const XATTR_PREFIX: &str = "user.fuseoverlayfs.";
 pub const OPAQUE_XATTR: &str = "user.fuseoverlayfs.opaque";
+pub const ORIGIN_XATTR: &str = "user.fuseoverlayfs.origin";
 
 pub const XATTR_CONTAINERS_OVERRIDE_PREFIX: &str = "user.containers.override_";
 

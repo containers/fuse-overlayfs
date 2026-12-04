@@ -76,6 +76,17 @@ fn copy_xattr(sfd: RawFd, dfd: RawFd) -> FsResult<()> {
     Ok(())
 }
 
+/// Record the lower path `origin` a node was copied up from.
+fn set_fd_origin(fd: RawFd, origin: &[u8]) -> FsResult<()> {
+    let mut value = origin.to_vec();
+    value.push(0);
+    match sxattr::fsetxattr(fd, xattr_consts::ORIGIN_XATTR, &value, 0) {
+        Ok(()) => Ok(()),
+        Err(e) if e.0 == libc::ENOTSUP => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Copy data from source fd to destination fd using FICLONE → sendfile → read/write fallback.
 fn copy_data(sfd: RawFd, dfd: RawFd, size: i64) -> FsResult<()> {
     use crate::sys::io;
@@ -171,7 +182,11 @@ pub fn create_node_directory(
     } else {
         st.st_mode
     };
-    fs::mkdirat(workdir_fd, &c_wd_name, backing_mode)?;
+    // Create the directory accessible by its owner, so that the xattrs below
+    // can be written and the directory can be renamed (which updates its
+    // ".." entry) also without CAP_FOWNER and CAP_DAC_OVERRIDE.  The final
+    // mode is applied once the directory is in place.
+    fs::mkdirat(workdir_fd, &c_wd_name, backing_mode | 0o700)?;
 
     // Open the new dir to set ownership/xattrs/timestamps
     let dfd = openat2::safe_openat(workdir_fd, wd_name.as_bytes(), libc::O_RDONLY, 0)?;
@@ -196,6 +211,14 @@ pub fn create_node_directory(
 
     // Copy xattrs from source to new dir
     let _ = copy_xattr(sfd.as_raw_fd(), dfd.as_raw_fd());
+
+    // Store the lower path before publishing the copied-up directory, so
+    // that its inode number is preserved after the node is reloaded.
+    // A failure leaves the node on the lower layer.
+    if let Err(e) = set_fd_origin(dfd.as_raw_fd(), &path) {
+        let _ = fs::unlinkat(workdir_fd, &c_wd_name, libc::AT_REMOVEDIR);
+        return Err(e);
+    }
 
     // Safely resolve destination parent for rename
     let (_dst_guard, dst_dirfd, c_dst_name) = openat2::open_parent_safe_cstr(upper_fd, &path)?;
@@ -236,6 +259,8 @@ pub fn create_node_directory(
             return Err(e);
         }
     }
+
+    fs::fchmod(dfd.as_raw_fd(), backing_mode & 0o7777)?;
 
     // Mark node as on upper layer
     if let Some(node) = nodes.get_mut(&node_id) {

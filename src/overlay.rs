@@ -789,6 +789,66 @@ impl OverlayInner {
         self.load_dir_entries(self.root_id, b".", config);
     }
 
+    /// Resolve the inode of the lower directory an upper directory was
+    /// copied up from, using the origin xattr stored on copy-up.
+    /// Returns the (ino, dev) of the lowest layer where the origin is visible.
+    fn lookup_origin(&self, path: &[u8], last_layer_stop: Option<usize>) -> Option<(u64, u64)> {
+        // The parent does not merge any lower layer.
+        if last_layer_stop == Some(0) {
+            return None;
+        }
+
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        let len = self.layers[0]
+            .ds
+            .getxattr(path, xattr::ORIGIN_XATTR, &mut buf)
+            .ok()?;
+        let origin = buf[..len].split(|&b| b == 0).next()?;
+        if origin.is_empty() {
+            return None;
+        }
+
+        // An opaque upper directory does not merge its origin; a lazy
+        // lookup reports the upper inode for it, so do the same here.
+        if self.is_opaque_dir_at(0, path) {
+            return None;
+        }
+
+        let (origin_parent, origin_name) = match origin.iter().rposition(|&b| b == b'/') {
+            Some(pos) => (&origin[..pos], &origin[pos + 1..]),
+            None => (&b"."[..], origin),
+        };
+
+        // Walk the lower layers like a lookup does: stop at whiteouts,
+        // non-directories and opaque directories, which hide the layers
+        // below them.
+        let mut found = None;
+        for (layer_idx, layer) in self.layers.iter().enumerate().skip(1) {
+            if self.is_wh_file(layer_idx, origin_parent, origin_name) {
+                break;
+            }
+            match layer.ds.statat(
+                origin,
+                libc::AT_SYMLINK_NOFOLLOW,
+                sstatx::STATX_TYPE | sstatx::STATX_INO,
+            ) {
+                Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR => {
+                    found = Some((st.st_ino as u64, st.st_dev as u64));
+                    if self.is_opaque_dir_at(layer_idx, origin) {
+                        break;
+                    }
+                }
+                Ok(_) => break,
+                Err(e) if e.0 == libc::ENOENT || e.0 == libc::ENOTDIR => {}
+                Err(_) => break,
+            }
+            if last_layer_stop == Some(layer_idx) {
+                break;
+            }
+        }
+        found
+    }
+
     /// Load directory entries from all layers into a node.
     fn load_dir_entries(&mut self, parent_id: NodeId, path: &[u8], config: &OverlayConfig) {
         self.load_dir_impl(parent_id, path, None, config);
@@ -973,6 +1033,20 @@ impl OverlayInner {
                 };
 
                 let actual_is_dir = (mode & libc::S_IFMT) == libc::S_IFDIR || is_dir;
+
+                // A directory copied up from a lower layer keeps the inode
+                // of its origin, as it had before the copy-up.
+                let (ino, dev) = if !config.fast_ino_check
+                    && actual_is_dir
+                    && layer_idx == 0
+                    && self.upper_layer().is_some()
+                {
+                    self.lookup_origin(&node_path, last_layer_stop)
+                        .unwrap_or((ino, dev))
+                } else {
+                    (ino, dev)
+                };
+
                 let mut child = OvlNode::new(entry.name, layer_idx, ino, dev, actual_is_dir);
                 child.mode = mode;
                 child.tmp_nlink = nlink;

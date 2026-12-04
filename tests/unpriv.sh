@@ -30,6 +30,23 @@ fi
 
 fusermount -u merged || [ $? -eq "${EXPECT_UMOUNT_STATUS:-0}" ]
 
+# Copy-up of a read-only directory, without CAP_FOWNER and CAP_DAC_OVERRIDE.
+rm -rf lower upper workdir merged
+mkdir lower upper workdir merged
+
+mkdir lower/rodir
+touch lower/rodir/f
+chmod 0555 lower/rodir
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir merged
+
+chmod 0500 merged/rodir
+test $(stat --printf=%a merged/rodir) -eq 500
+test $(stat --printf=%a upper/rodir) -eq 500
+
+fusermount -u merged || [ $? -eq "${EXPECT_UMOUNT_STATUS:-0}" ]
+chmod 0755 lower/rodir upper/rodir
+
 # xattr_permissions=2
 rm -rf lower upper workdir merged
 mkdir lower upper workdir merged
