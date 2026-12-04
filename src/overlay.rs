@@ -806,6 +806,23 @@ impl OverlayInner {
         }
     }
 
+    /// Whether `path` is an opaque directory on layer `layer_idx`.  Errors
+    /// other than a missing path are logged and treated as not opaque.
+    fn is_opaque_dir_at(&self, layer_idx: usize, path: &[u8]) -> bool {
+        match whiteout::is_directory_opaque(self.layers[layer_idx].ds.as_ref(), path) {
+            Ok(opaque) => opaque,
+            Err(e) if e.0 == libc::ENOENT || e.0 == libc::ENOTDIR => false,
+            Err(e) => {
+                debug!(
+                    "cannot check opaque state for {:?}: {}",
+                    String::from_utf8_lossy(path),
+                    e.0
+                );
+                false
+            }
+        }
+    }
+
     /// Shared implementation for loading directory entries from all layers.
     /// `last_layer_stop`: if Some(idx), stop after processing that layer index.
     fn load_dir_impl(
@@ -859,6 +876,20 @@ impl OverlayInner {
                     .get(&parent_id)
                     .and_then(|p| p.get_child(&entry.name))
                 {
+                    // An opaque directory hides the same directory on the
+                    // layers below it: keep last_layer_idx pointing to the
+                    // layer where the opaque directory was found.
+                    let seen_dir_layer = self
+                        .nodes
+                        .get(&existing_id)
+                        .filter(|e| e.is_dir() && e.last_layer_idx < layer_idx)
+                        .map(|e| e.last_layer_idx);
+                    if let Some(seen_layer) = seen_dir_layer {
+                        let child_path = Self::child_path(path, &entry.name);
+                        if self.is_opaque_dir_at(seen_layer, &child_path) {
+                            continue;
+                        }
+                    }
                     if let Some(existing) = self.nodes.get_mut(&existing_id) {
                         existing.last_layer_idx = layer_idx;
                     }
@@ -1053,6 +1084,13 @@ impl OverlayInner {
                         existing.tmp_dev = st.st_dev as u64;
                         existing.tmp_nlink = st.st_nlink as u64;
                         existing.last_layer_idx = layer_idx;
+                        // An opaque directory hides the layers below it.
+                        if existing.is_dir()
+                            && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                            && self.is_opaque_dir_at(layer_idx, &path)
+                        {
+                            stop_lookup = true;
+                        }
                         continue;
                     }
 
