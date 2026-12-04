@@ -382,4 +382,80 @@ test -z "$(ls -A merged/d)"
 umount merged
 rm -rf lower upper workdir merged
 
+# ========================================
+# Test 17: Preserve opaque child after parent reload
+# ========================================
+echo "=== Test 17: Opaque child survives parent reload ==="
+mkdir -p lower/P/d upper workdir merged
+echo "lower" > lower/P/d/X
+echo "y" > lower/P/Y
+
+# Make P/d opaque in the upper layer, then remount to exercise cached reloads.
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir merged
+rm -rf merged/P/d
+mkdir merged/P/d
+echo "upper" > merged/P/d/X
+umount merged
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir merged
+test "$(cat merged/P/d/X)" = "upper"
+rm merged/P/Y
+# The failed rmdir reloads P while its opaque child remains.
+if rmdir merged/P 2>/dev/null; then
+    echo "ERROR: P should still contain the opaque directory"
+    exit 1
+fi
+rm merged/P/d/X
+test ! -e merged/P/d/X
+echo "replacement" > merged/P/d/X
+test "$(cat merged/P/d/X)" = "replacement"
+
+umount merged
+rm -rf lower upper workdir merged
+
+# ========================================
+# Test 18: Opaque child hides lower entries on lazy lookup
+# ========================================
+echo "=== Test 18: Opaque child hides lower entries on lazy lookup ==="
+mkdir -p lower/P/d upper/P/d workdir merged
+echo "lower" > lower/P/d/L
+setfattr -n user.fuseoverlayfs.opaque -v y upper/P/d
+
+# static_nlink skips the directory reload on lookup, so the lookup of
+# P/d/L goes through the lazy path that relies on P/d's last layer.
+fuse-overlayfs -o static_nlink,lowerdir=lower,upperdir=upper,workdir=workdir merged
+ls merged/P > /dev/null
+test ! -e merged/P/d/L
+umount merged
+rm -rf lower upper workdir merged
+
+# ========================================
+# Test 19: Opaque directory in a lower layer of a read-only mount
+# ========================================
+echo "=== Test 19: Opaque lower directory hides deeper layers (read-only) ==="
+mkdir -p lower1/P/d lower2/P/d merged
+setfattr -n user.fuseoverlayfs.opaque -v y lower1/P/d
+echo "hidden" > lower2/P/d/X
+
+# Listing P must not extend P/d past the opaque layer, or the lazy
+# lookup of P/d/X (static_nlink skips the reload) reaches lower2.
+fuse-overlayfs -o static_nlink,lowerdir=lower1:lower2 merged
+ls merged/P > /dev/null
+test ! -e merged/P/d/X
+umount merged
+rm -rf lower1 lower2 merged
+
+# ========================================
+# Test 20: Lazy lookup stops at an opaque directory in a lower layer
+# ========================================
+echo "=== Test 20: Lazy lookup stops at opaque lower directory ==="
+mkdir -p upper/P/d lower1/P/d lower2/P/d workdir merged
+setfattr -n user.fuseoverlayfs.opaque -v y lower1/P/d
+echo "hidden" > lower2/P/d/X
+
+fuse-overlayfs -o static_nlink,lowerdir=lower1:lower2,upperdir=upper,workdir=workdir merged
+test ! -e merged/P/d/X
+umount merged
+rm -rf upper lower1 lower2 workdir merged
+
 echo "All directory operation tests passed!"

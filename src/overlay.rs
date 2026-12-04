@@ -789,6 +789,66 @@ impl OverlayInner {
         self.load_dir_entries(self.root_id, b".", config);
     }
 
+    /// Resolve the inode of the lower directory an upper directory was
+    /// copied up from, using the origin xattr stored on copy-up.
+    /// Returns the (ino, dev) of the lowest layer where the origin is visible.
+    fn lookup_origin(&self, path: &[u8], last_layer_stop: Option<usize>) -> Option<(u64, u64)> {
+        // The parent does not merge any lower layer.
+        if last_layer_stop == Some(0) {
+            return None;
+        }
+
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        let len = self.layers[0]
+            .ds
+            .getxattr(path, xattr::ORIGIN_XATTR, &mut buf)
+            .ok()?;
+        let origin = buf[..len].split(|&b| b == 0).next()?;
+        if origin.is_empty() {
+            return None;
+        }
+
+        // An opaque upper directory does not merge its origin; a lazy
+        // lookup reports the upper inode for it, so do the same here.
+        if self.is_opaque_dir_at(0, path) {
+            return None;
+        }
+
+        let (origin_parent, origin_name) = match origin.iter().rposition(|&b| b == b'/') {
+            Some(pos) => (&origin[..pos], &origin[pos + 1..]),
+            None => (&b"."[..], origin),
+        };
+
+        // Walk the lower layers like a lookup does: stop at whiteouts,
+        // non-directories and opaque directories, which hide the layers
+        // below them.
+        let mut found = None;
+        for (layer_idx, layer) in self.layers.iter().enumerate().skip(1) {
+            if self.is_wh_file(layer_idx, origin_parent, origin_name) {
+                break;
+            }
+            match layer.ds.statat(
+                origin,
+                libc::AT_SYMLINK_NOFOLLOW,
+                sstatx::STATX_TYPE | sstatx::STATX_INO,
+            ) {
+                Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR => {
+                    found = Some((st.st_ino as u64, st.st_dev as u64));
+                    if self.is_opaque_dir_at(layer_idx, origin) {
+                        break;
+                    }
+                }
+                Ok(_) => break,
+                Err(e) if e.0 == libc::ENOENT || e.0 == libc::ENOTDIR => {}
+                Err(_) => break,
+            }
+            if last_layer_stop == Some(layer_idx) {
+                break;
+            }
+        }
+        found
+    }
+
     /// Load directory entries from all layers into a node.
     fn load_dir_entries(&mut self, parent_id: NodeId, path: &[u8], config: &OverlayConfig) {
         self.load_dir_impl(parent_id, path, None, config);
@@ -803,6 +863,23 @@ impl OverlayInner {
             Some(self.layers.len().saturating_sub(1))
         } else {
             self.nodes.get(&node_id).map(|n| n.last_layer_idx)
+        }
+    }
+
+    /// Whether `path` is an opaque directory on layer `layer_idx`.  Errors
+    /// other than a missing path are logged and treated as not opaque.
+    fn is_opaque_dir_at(&self, layer_idx: usize, path: &[u8]) -> bool {
+        match whiteout::is_directory_opaque(self.layers[layer_idx].ds.as_ref(), path) {
+            Ok(opaque) => opaque,
+            Err(e) if e.0 == libc::ENOENT || e.0 == libc::ENOTDIR => false,
+            Err(e) => {
+                debug!(
+                    "cannot check opaque state for {:?}: {}",
+                    String::from_utf8_lossy(path),
+                    e.0
+                );
+                false
+            }
         }
     }
 
@@ -859,6 +936,20 @@ impl OverlayInner {
                     .get(&parent_id)
                     .and_then(|p| p.get_child(&entry.name))
                 {
+                    // An opaque directory hides the same directory on the
+                    // layers below it: keep last_layer_idx pointing to the
+                    // layer where the opaque directory was found.
+                    let seen_dir_layer = self
+                        .nodes
+                        .get(&existing_id)
+                        .filter(|e| e.is_dir() && e.last_layer_idx < layer_idx)
+                        .map(|e| e.last_layer_idx);
+                    if let Some(seen_layer) = seen_dir_layer {
+                        let child_path = Self::child_path(path, &entry.name);
+                        if self.is_opaque_dir_at(seen_layer, &child_path) {
+                            continue;
+                        }
+                    }
                     if let Some(existing) = self.nodes.get_mut(&existing_id) {
                         existing.last_layer_idx = layer_idx;
                     }
@@ -942,6 +1033,20 @@ impl OverlayInner {
                 };
 
                 let actual_is_dir = (mode & libc::S_IFMT) == libc::S_IFDIR || is_dir;
+
+                // A directory copied up from a lower layer keeps the inode
+                // of its origin, as it had before the copy-up.
+                let (ino, dev) = if !config.fast_ino_check
+                    && actual_is_dir
+                    && layer_idx == 0
+                    && self.upper_layer().is_some()
+                {
+                    self.lookup_origin(&node_path, last_layer_stop)
+                        .unwrap_or((ino, dev))
+                } else {
+                    (ino, dev)
+                };
+
                 let mut child = OvlNode::new(entry.name, layer_idx, ino, dev, actual_is_dir);
                 child.mode = mode;
                 child.tmp_nlink = nlink;
@@ -1053,6 +1158,13 @@ impl OverlayInner {
                         existing.tmp_dev = st.st_dev as u64;
                         existing.tmp_nlink = st.st_nlink as u64;
                         existing.last_layer_idx = layer_idx;
+                        // An opaque directory hides the layers below it.
+                        if existing.is_dir()
+                            && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                            && self.is_opaque_dir_at(layer_idx, &path)
+                        {
+                            stop_lookup = true;
+                        }
                         continue;
                     }
 

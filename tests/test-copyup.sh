@@ -330,4 +330,75 @@ else
     echo "strace not found, skipping"
 fi
 
+# ========================================
+# Test 14: Directory copy-up preserves inode across remount
+# ========================================
+echo "=== Test 14: Directory copy-up preserves inode across remount ==="
+mkdir -p lower upper workdir merged
+
+# The upper filesystem must support user xattrs for origin tracking.
+if setfattr -n user.fuseoverlayfs.test -v yes upper 2>/dev/null; then
+    setfattr -x user.fuseoverlayfs.test upper
+    mkdir -p lower/origin_dir/nested
+    fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir merged
+
+    inode_before=$(stat -c %i lower/origin_dir)
+    nested_inode_before=$(stat -c %i lower/origin_dir/nested)
+    mkdir merged/origin_dir/nested/child
+    test "$(stat -c %i merged/origin_dir)" = "$inode_before"
+
+    # Remount discards cached nodes, forcing lookup from the stored origin.
+    umount merged
+    fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir merged
+    test "$(stat -c %i merged/origin_dir)" = "$inode_before"
+    test "$(stat -c %i merged/origin_dir/nested)" = "$nested_inode_before"
+    test -d merged/origin_dir/nested/child
+    umount merged
+else
+    echo "SKIP: upper filesystem does not support user xattrs"
+fi
+rm -rf lower upper workdir merged
+
+# ========================================
+# Test 15: Directory origin does not resolve past an opaque lower directory
+# ========================================
+echo "=== Test 15: Directory origin stops at opaque lower directory ==="
+mkdir -p lower1/d lower2/d upper workdir merged
+
+if setfattr -n user.fuseoverlayfs.opaque -v y lower1/d 2>/dev/null; then
+    inode=$(stat -c %i lower1/d)
+    fuse-overlayfs -o lowerdir=lower1:lower2,upperdir=upper,workdir=workdir merged
+    test "$(stat -c %i merged/d)" = "$inode"
+    mkdir merged/d/child
+    umount merged
+    fuse-overlayfs -o lowerdir=lower1:lower2,upperdir=upper,workdir=workdir merged
+    test "$(stat -c %i merged/d)" = "$inode"
+    umount merged
+else
+    echo "SKIP: lower filesystem does not support user xattrs"
+fi
+rm -rf lower1 lower2 upper workdir merged
+
+# ========================================
+# Test 16: Opaque upper directory with an origin: lookup and listing agree
+# ========================================
+echo "=== Test 16: Opaque directory with origin has a stable inode ==="
+mkdir -p lower/P/d upper/P/d workdir merged
+
+if setfattr -n user.fuseoverlayfs.origin -v P/d upper/P/d 2>/dev/null; then
+    setfattr -n user.fuseoverlayfs.opaque -v y upper/P/d
+    # static_nlink skips the directory reload on lookup, so the first mount
+    # resolves P/d through a lazy lookup and the second through a listing.
+    fuse-overlayfs -o static_nlink,lowerdir=lower,upperdir=upper,workdir=workdir merged
+    lookup_inode=$(stat -c %i merged/P/d)
+    umount merged
+    fuse-overlayfs -o static_nlink,lowerdir=lower,upperdir=upper,workdir=workdir merged
+    ls merged/P > /dev/null
+    test "$(stat -c %i merged/P/d)" = "$lookup_inode"
+    umount merged
+else
+    echo "SKIP: upper filesystem does not support user xattrs"
+fi
+rm -rf lower upper workdir merged
+
 echo "All copy-up tests passed!"
