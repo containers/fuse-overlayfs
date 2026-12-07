@@ -22,6 +22,7 @@
 #include <sys/stat.h>
 #include <plugin-manager.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <sys/types.h>
 
 #define ACL_XATTR "system.posix_acl_default"
@@ -48,6 +49,14 @@ struct ovl_node
   char *path;
   char *name;
   int hidden_dirfd;
+  /* Inode on disk of the hidden copy in the workdir. */
+  ino_t hidden_ino;
+  dev_t hidden_dev;
+  /* Inode on disk of an upper file, tmp_ino can be its origin. */
+  ino_t backing_ino;
+  dev_t backing_dev;
+  /* st_ino reported before the node was copied up and hidden. */
+  uint64_t saved_st_ino;
   int node_lookups;
   size_t name_hash;
   Hash_table *inodes;
@@ -60,6 +69,9 @@ struct ovl_node
   unsigned int do_unlink : 1;
   unsigned int do_rmdir : 1;
   unsigned int hidden : 1;
+  unsigned int hidden_counted : 1;
+  unsigned int backing_known : 1;
+  unsigned int saved_st_ino_known : 1;
   unsigned int whiteout : 1;
   unsigned int loaded : 1;
 };
