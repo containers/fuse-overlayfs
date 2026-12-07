@@ -5,6 +5,7 @@
 set -xeuo pipefail
 
 cleanup() {
+    exec 9<&-
     cd /
     umount "$MERGED" 2>/dev/null || true
     rm -rf "$TESTDIR"
@@ -324,5 +325,37 @@ test "$(stat -c %a merged2/d/a)" = "644"
 
 umount merged2
 rm -rf l1 upper1 upper2 workdir1 workdir2 merged1 merged2
+
+# ========================================
+# Test 13: nlink of an open, unlinked file
+# ========================================
+echo "=== Test 13: nlink of an open, unlinked file ==="
+mkdir -p lower upper workdir merged
+
+echo lower > lower/lowerfile
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir merged
+
+echo x > merged/single
+exec 9<merged/single
+rm merged/single
+test "$(stat -L -c %h /proc/self/fd/9)" = "0"
+exec 9<&-
+
+exec 9<merged/lowerfile
+rm merged/lowerfile
+test "$(stat -L -c %h /proc/self/fd/9)" = "0"
+exec 9<&-
+
+echo y > merged/multi_a
+ln merged/multi_a merged/multi_b
+exec 9<merged/multi_a
+rm merged/multi_a
+test "$(stat -L -c %h /proc/self/fd/9)" = "1"
+test "$(stat -c %h merged/multi_b)" = "1"
+exec 9<&-
+
+umount merged
+rm -rf lower upper workdir merged
 
 echo "All hard link tests passed!"
