@@ -1037,9 +1037,11 @@ rpl_stat (fuse_req_t req, struct ovl_node *node, int fd, const char *path, struc
     {
       struct ovl_node *n;
 
+      /* hide_node keeps the last removed name while the file is open.  */
       st->st_nlink = 0;
       for (n = node->ino->node; n; n = n->next_link)
-        st->st_nlink++;
+        if (! n->hidden)
+          st->st_nlink++;
     }
 
   return ret;
