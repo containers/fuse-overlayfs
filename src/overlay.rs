@@ -3555,6 +3555,7 @@ impl Filesystem for OverlayFs {
         // Register entries in inode table so FUSE inodes match what lookup would return
         let mut inner = self.inner.write();
         for (i, name, raw_ino, mode, attr, node_id) in &entries {
+            let mut lookup_key = None;
             let fuse_ino = if let Some(nid) = node_id {
                 if let Some(node) = inner.nodes.get(nid) {
                     let tmp_ino = node.tmp_ino;
@@ -3566,7 +3567,7 @@ impl Filesystem for OverlayFs {
                         .inodes
                         .register(&oi.nodes, *nid, tmp_ino, tmp_dev, nmode, is_lower)
                     {
-                        oi.inodes.inc_lookup(&key);
+                        lookup_key = Some(key);
                         ino_val
                     } else {
                         *raw_ino
@@ -3613,6 +3614,10 @@ impl Filesystem for OverlayFs {
                 Generation(0),
             ) {
                 break;
+            }
+            // Only entries that made it into the reply count as a lookup.
+            if let Some(key) = lookup_key {
+                inner.inodes.inc_lookup(&key);
             }
         }
         reply.ok();
