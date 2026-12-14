@@ -1978,9 +1978,15 @@ impl Filesystem for OverlayFs {
                     crate::sys::fs::fchmod(fd, new_mode)
                 } else {
                     match safe_parent(layer.ds.root_fd(), &path) {
-                        Ok((_guard, dirfd, c_name)) => {
-                            crate::sys::fs::fchmodat(dirfd, &c_name, new_mode, 0)
-                        }
+                        // Never follow a symlink in the final component: the
+                        // path may have been replaced in the upper layer since
+                        // the O_NOFOLLOW open above failed.
+                        Ok((_guard, dirfd, c_name)) => crate::sys::fs::fchmodat(
+                            dirfd,
+                            &c_name,
+                            new_mode,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        ),
                         Err(e) => Err(e),
                     }
                 };

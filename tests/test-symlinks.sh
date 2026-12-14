@@ -196,4 +196,31 @@ grep new_target merged/replaced
 umount merged
 rm -rf lower upper workdir merged
 
+# ========================================
+# Test 11: chmod must not follow a symlink swapped into the upper layer
+# ========================================
+echo "=== Test 11: chmod does not follow upper-layer symlink ==="
+mkdir -p lower upper workdir merged outside
+
+echo "outside" > outside/target
+chmod 0755 outside/target
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,timeout=1000000000 merged
+
+mkdir merged/d
+touch merged/d/e
+chmod 0644 merged/d/e
+
+# Replace the upper file behind the daemon's back with a symlink pointing
+# outside of the upper layer.
+mv upper/d/e upper/d/e.real
+ln -s "$TESTDIR/outside/target" upper/d/e
+
+# The chmod may fail, but it must never change the symlink target.
+chmod 04777 merged/d/e 2>/dev/null || true
+test "$(stat -c %a outside/target)" = "755"
+
+umount merged
+rm -rf lower upper workdir merged outside
+
 echo "All symlink tests passed!"
