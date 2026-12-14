@@ -122,6 +122,10 @@ struct OverlayInner {
     can_mknod: bool,
     /// fsync copied-up files before they become visible (`config.fsync`).
     sync_copyup: bool,
+    /// Hidden workdir copies of unlinked files that are still open, keyed
+    /// by the (ino, dev) of the file on disk. One file can have several
+    /// inode table entries, e.g. after a copy-up and a link.
+    hidden_links: FxHashMap<InodeKey, usize>,
 }
 
 struct DirHandle {
@@ -167,6 +171,7 @@ impl OverlayFs {
                 wd_counter: 1,
                 can_mknod: std::env::var("FUSE_OVERLAYFS_DISABLE_OVL_WHITEOUT").is_err(),
                 sync_copyup,
+                hidden_links: FxHashMap::default(),
             }),
             open_files: RwLock::new(FxHashMap::default()),
             next_fh: AtomicU64::new(1),
@@ -316,6 +321,18 @@ impl OverlayFs {
             }
         }
 
+        // The file handle that st_ino was based on so far, from before the
+        // copy-up below, so st_ino of an open file does not change.
+        let nfs_fh = if self.config.nfs_filehandles != 0 {
+            let path = inner.node_path(node_id);
+            inner
+                .node_and_layer(node_id)
+                .map(|(_, layer)| layer.ds.get_nfs_filehandle(&path))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
         if let Err(e) = inner.get_node_up(node_id) {
             reply.error(Errno::from_i32(e.0));
             return;
@@ -337,6 +354,9 @@ impl OverlayFs {
             reply.error(Errno::from_i32(e.0));
             return;
         }
+        if let Some(node) = inner.nodes.get_mut(&node_id) {
+            node.hidden_nfs_fh = nfs_fh;
+        }
 
         // Remove from parent's children, clean up inode table, and drop from arena.
         // If other hardlink names still reference the same inode, remember the
@@ -347,7 +367,9 @@ impl OverlayFs {
             .get_mut(&pnode_id)
             .and_then(|p| p.remove_child(name))
         {
+            let mut still_referenced = false;
             if let Some(node) = inner.nodes.get(&removed_id) {
+                let is_dir = node.is_dir();
                 let key = InodeKey {
                     ino: node.tmp_ino,
                     dev: node.tmp_dev,
@@ -367,9 +389,18 @@ impl OverlayFs {
                         inval_fuse_ino = Some(fuse_ino);
                     }
                 }
-                inner.inodes.remove_node_id(&key, removed_id);
+                let oi = &mut *inner;
+                if is_dir {
+                    oi.inodes.remove_node_id(&key, removed_id);
+                } else {
+                    still_referenced = oi.inodes.unlink_node(&oi.nodes, &key, removed_id);
+                }
             }
-            inner.nodes.remove(&removed_id);
+            if still_referenced {
+                inner.track_hidden_link(removed_id);
+            } else {
+                inner.nodes.remove(&removed_id);
+            }
         }
 
         // Drop the write lock before sending the notification.
@@ -644,7 +675,13 @@ impl OverlayInner {
     /// Get the inode number for a node with a pre-computed path.
     /// Avoids redundant path computation when the caller already has the path.
     fn get_st_ino_with_path(&self, node: &OvlNode, path: &[u8], config: &OverlayConfig) -> u64 {
-        let ino = if config.nfs_filehandles != 0 {
+        let ino = if node.hidden {
+            if config.nfs_filehandles != 0 && node.hidden_nfs_fh != 0 {
+                node.hidden_nfs_fh
+            } else {
+                node.tmp_ino
+            }
+        } else if config.nfs_filehandles != 0 {
             let layer = match self.layer(node.layer_idx) {
                 Ok(l) => l,
                 Err(_) => return node.tmp_ino,
@@ -687,11 +724,26 @@ impl OverlayInner {
     ) -> FsResult<libc::stat> {
         let node = self.nodes.get(&node_id).ok_or(FsError(libc::ENOENT))?;
         let mut st = self.do_stat_with_path(node, fd, path)?;
+        let on_disk = InodeKey {
+            ino: st.st_ino as u64,
+            dev: st.st_dev as u64,
+        };
 
         // Apply stat override from xattr (must be before UID/GID mapping)
         let layer = self.layer(node.layer_idx)?;
         if layer.stat_override_mode() != StatOverrideMode::None {
-            let _ = override_mode(layer, fd, path, &mut st);
+            let hidden_path;
+            let source = if fd >= 0 {
+                OverrideSource::Fd(fd)
+            } else if node.hidden {
+                // The file now lives in the workdir, not at `path` on the layer.
+                let name = node.hidden_path.as_deref().unwrap_or("");
+                hidden_path = crate::sys::openat2::proc_fd_path(node.hidden_dirfd, name.as_bytes());
+                OverrideSource::HostPath(&hidden_path)
+            } else {
+                OverrideSource::LayerPath(path)
+            };
+            let _ = override_mode(layer, source, &mut st);
         }
 
         st.st_uid = mapping::find_mapping(
@@ -732,6 +784,12 @@ impl OverlayInner {
                 }
                 st.st_nlink = nlink as _;
             }
+        } else if node.layer_idx == 0 && self.upper_layer().is_some() {
+            // Every upper name is visible, but not all of them may be loaded,
+            // so trust the link count on disk. Only the copies of removed
+            // names in the workdir do not count.
+            let hidden = self.hidden_links.get(&on_disk).copied().unwrap_or(0);
+            st.st_nlink = st.st_nlink.saturating_sub(hidden as _);
         } else {
             // Count hardlinks via inode table
             if node.tmp_ino != 0 {
@@ -1154,9 +1212,13 @@ impl OverlayInner {
                 Err(_) => return None,
                 Ok(st) => {
                     if let Some(ref mut existing) = found_node {
-                        existing.tmp_ino = st.st_ino as u64;
-                        existing.tmp_dev = st.st_dev as u64;
-                        existing.tmp_nlink = st.st_nlink as u64;
+                        // A file on a higher layer is its own file, keep its
+                        // inode like load_dir does. Only directories merge.
+                        if existing.is_dir() {
+                            existing.tmp_ino = st.st_ino as u64;
+                            existing.tmp_dev = st.st_dev as u64;
+                            existing.tmp_nlink = st.st_nlink as u64;
+                        }
                         existing.last_layer_idx = layer_idx;
                         // An opaque directory hides the layers below it.
                         if existing.is_dir()
@@ -1494,6 +1556,44 @@ impl OverlayInner {
         Ok(())
     }
 
+    /// Count the hidden copy of an unlinked node that is kept while open.
+    fn track_hidden_link(&mut self, node_id: NodeId) {
+        let Some(node) = self.nodes.get_mut(&node_id) else {
+            return;
+        };
+        let Some(name) = node.hidden_path.as_deref() else {
+            return;
+        };
+        let Ok(c_name) = crate::error::cstr(name) else {
+            return;
+        };
+        let Ok(st) = crate::sys::fs::fstatat(node.hidden_dirfd, &c_name, libc::AT_SYMLINK_NOFOLLOW)
+        else {
+            return;
+        };
+        let on_disk = InodeKey {
+            ino: st.st_ino as u64,
+            dev: st.st_dev as u64,
+        };
+        node.hidden_on_disk = Some(on_disk);
+        *self.hidden_links.entry(on_disk).or_default() += 1;
+    }
+
+    /// Drop a kept unlinked node, which also deletes its hidden copy.
+    fn remove_hidden_node(&mut self, node_id: NodeId) {
+        let Some(node) = self.nodes.remove(&node_id) else {
+            return;
+        };
+        if let Some(on_disk) = node.hidden_on_disk
+            && let Some(count) = self.hidden_links.get_mut(&on_disk)
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.hidden_links.remove(&on_disk);
+            }
+        }
+    }
+
     /// Helper to get a node_id for write operations that need to find by FUSE ino.
     /// Resolve a FUSE inode to a NodeId, checking for existence and whiteouts.
     fn resolve_node(&self, ino: u64) -> FsResult<NodeId> {
@@ -1756,7 +1856,9 @@ impl Filesystem for OverlayFs {
         let ino = u64::from(ino);
         debug!("forget(ino={}, nlookup={})", ino, nlookup);
         let mut inner = self.inner.write();
-        inner.inodes.forget(ino, nlookup);
+        if let Some(node_id) = inner.inodes.forget(ino, nlookup) {
+            inner.remove_hidden_node(node_id);
+        }
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
@@ -1776,7 +1878,10 @@ impl Filesystem for OverlayFs {
             return;
         }
 
-        match inner.resolve_node(ino) {
+        let resolved = inner
+            .resolve_node(ino)
+            .or_else(|e| inner.inodes.unlinked_node(ino).ok_or(e));
+        match resolved {
             Err(e) => reply.error(Errno::from_i32(e.0)),
             Ok(node_id) => match inner.rpl_stat(node_id, -1, &self.config) {
                 Ok(st) => reply.attr(&self.timeout(), &stat_to_attr(&st)),
@@ -2762,7 +2867,11 @@ impl Filesystem for OverlayFs {
         };
 
         match inner.create_and_register_child(dparent_id, newname_bytes, &st, false) {
-            Some((_child_id, fuse_ino)) => {
+            Some((child_id, fuse_ino)) => {
+                // Same attributes as getattr, including the nlink adjustment
+                // for hidden copies of removed names. The lookup is already
+                // counted, so do not fail the reply here.
+                let st = inner.rpl_stat(child_id, -1, &self.config).unwrap_or(st);
                 let mut attr = stat_to_attr(&st);
                 attr.ino = INodeNo(fuse_ino);
                 reply.entry(&self.timeout(), &attr, Generation(0));
@@ -3555,6 +3664,16 @@ impl Filesystem for OverlayFs {
         // Register entries in inode table so FUSE inodes match what lookup would return
         let mut inner = self.inner.write();
         for (i, name, raw_ino, mode, attr, node_id) in &entries {
+            // The snapshot was taken at opendir. A name removed since then
+            // must not come back: its node is either gone from the arena or
+            // kept hidden while open. Skip it entirely, otherwise its stale
+            // inode number could match a retained inode and the kernel would
+            // take a lookup reference on it that is not counted here.
+            if let Some(nid) = node_id
+                && inner.nodes.get(nid).is_none_or(|n| n.hidden)
+            {
+                continue;
+            }
             let mut lookup_key = None;
             let fuse_ino = if let Some(nid) = node_id {
                 if let Some(node) = inner.nodes.get(nid) {
@@ -3955,10 +4074,19 @@ impl Filesystem for OverlayFs {
     }
 }
 
+/// Where to read the stat override xattr from.
+enum OverrideSource<'a> {
+    Fd(RawFd),
+    /// Path relative to the layer root.
+    LayerPath(&'a [u8]),
+    /// Absolute path, e.g. through /proc/self/fd.
+    HostPath(&'a [u8]),
+}
+
 /// Apply stat override from xattr if the layer has a stat_override_mode set.
 /// Only applies to regular files and directories (matching C behavior).
 /// Format: "uid:gid:mode" or "uid:gid:mode:type"
-fn override_mode(layer: &OvlLayer, fd: RawFd, path: &[u8], st: &mut libc::stat) -> FsResult<()> {
+fn override_mode(layer: &OvlLayer, source: OverrideSource, st: &mut libc::stat) -> FsResult<()> {
     let file_type = st.st_mode & libc::S_IFMT;
     if file_type != libc::S_IFDIR && file_type != libc::S_IFREG {
         return Ok(());
@@ -3973,18 +4101,15 @@ fn override_mode(layer: &OvlLayer, fd: RawFd, path: &[u8], st: &mut libc::stat) 
     };
 
     let mut buf = [0u8; 64];
-    let len = if fd >= 0 {
-        match sxattr::fgetxattr(fd, xattr_name, &mut buf) {
-            Ok(n) => n,
-            Err(e) if e.0 == libc::ENODATA || e.0 == libc::ENOTSUP => return Ok(()),
-            Err(e) => return Err(e),
-        }
-    } else {
-        match layer.ds.getxattr(path, xattr_name, &mut buf) {
-            Ok(n) => n,
-            Err(e) if e.0 == libc::ENODATA || e.0 == libc::ENOTSUP => return Ok(()),
-            Err(e) => return Err(e),
-        }
+    let result = match source {
+        OverrideSource::Fd(fd) => sxattr::fgetxattr(fd, xattr_name, &mut buf),
+        OverrideSource::LayerPath(path) => layer.ds.getxattr(path, xattr_name, &mut buf),
+        OverrideSource::HostPath(path) => sxattr::lgetxattr(path, xattr_name, &mut buf),
+    };
+    let len = match result {
+        Ok(n) => n,
+        Err(e) if e.0 == libc::ENODATA || e.0 == libc::ENOTSUP => return Ok(()),
+        Err(e) => return Err(e),
     };
 
     let s = std::str::from_utf8(&buf[..len]).map_err(|_| FsError(libc::EINVAL))?;
