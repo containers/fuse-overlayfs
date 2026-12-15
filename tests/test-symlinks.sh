@@ -196,4 +196,64 @@ grep new_target merged/replaced
 umount merged
 rm -rf lower upper workdir merged
 
+# ========================================
+# Test 11: chmod must not follow a symlink swapped into the upper layer
+# ========================================
+echo "=== Test 11: chmod does not follow upper-layer symlink ==="
+mkdir -p lower upper workdir merged outside
+
+echo "outside" > outside/target
+chmod 0755 outside/target
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,timeout=1000000000 merged
+
+mkdir merged/d
+touch merged/d/e
+chmod 0644 merged/d/e
+
+# Replace the upper file behind the daemon's back with a symlink pointing
+# outside of the upper layer.
+mv upper/d/e upper/d/e.real
+ln -s "$TESTDIR/outside/target" upper/d/e
+
+# The chmod may fail, but it must never change the symlink target.
+chmod 04777 merged/d/e 2>/dev/null || true
+test "$(stat -c %a outside/target)" = "755"
+
+umount merged
+rm -rf lower upper workdir merged outside
+
+# ========================================
+# Test 12: truncate must not follow a symlink swapped into the upper layer
+# ========================================
+echo "=== Test 12: truncate does not follow upper-layer symlink ==="
+mkdir -p lower upper workdir merged outside
+
+printf "outside-content\n" > outside/target
+orig_size=$(stat -c %s outside/target)
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,timeout=1000000000 merged
+
+mkdir merged/d
+echo "upper-content" > merged/d/e
+stat merged/d/e > /dev/null
+
+# Replace the upper file behind the daemon's back with a symlink pointing
+# outside of the upper layer.
+mv upper/d/e upper/d/e.real
+ln -s "$TESTDIR/outside/target" upper/d/e
+
+# Call truncate(2) by pathname (no file handle) so the kernel sends FUSE
+# SETATTR(size=0, fh=None). It must fail and leave the symlink target intact.
+set +e
+python3 -c 'import os, sys; os.truncate(sys.argv[1], 0)' merged/d/e 2>/dev/null
+rc=$?
+set -e
+test "$rc" -ne 0
+test "$(stat -c %s outside/target)" = "$orig_size"
+test "$(cat outside/target)" = "outside-content"
+
+umount merged
+rm -rf lower upper workdir merged outside
+
 echo "All symlink tests passed!"

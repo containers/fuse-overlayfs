@@ -46,7 +46,7 @@ macro_rules! cstring {
 use crate::sys::openat2::open_parent_safe_cstr as safe_parent;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
-use std::ffi::{CString, OsStr};
+use std::ffi::OsStr;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
@@ -1840,7 +1840,15 @@ impl Filesystem for OverlayFs {
                 } else {
                     libc::O_RDONLY
                 };
-            layer.ds.openat(&path, open_flags, 0).ok()
+            match layer.ds.openat(&path, open_flags, 0) {
+                Ok(fd) => Some(fd),
+                // A path-based truncate would follow a trailing symlink.
+                Err(e) if size.is_some() => {
+                    reply.error(Errno::from_i32(e.0));
+                    return;
+                }
+                Err(_) => None,
+            }
         } else {
             None
         };
@@ -1978,9 +1986,15 @@ impl Filesystem for OverlayFs {
                     crate::sys::fs::fchmod(fd, new_mode)
                 } else {
                     match safe_parent(layer.ds.root_fd(), &path) {
-                        Ok((_guard, dirfd, c_name)) => {
-                            crate::sys::fs::fchmodat(dirfd, &c_name, new_mode, 0)
-                        }
+                        // Never follow a symlink in the final component: the
+                        // path may have been replaced in the upper layer since
+                        // the O_NOFOLLOW open above failed.
+                        Ok((_guard, dirfd, c_name)) => crate::sys::fs::fchmodat(
+                            dirfd,
+                            &c_name,
+                            new_mode,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        ),
                         Err(e) => Err(e),
                     }
                 };
@@ -2019,29 +2033,13 @@ impl Filesystem for OverlayFs {
         }
 
         if let Some(new_size) = size {
-            let result = if fd >= 0 {
-                crate::sys::io::ftruncate(fd, new_size as i64)
-            } else {
-                match safe_parent(layer.ds.root_fd(), &path) {
-                    Ok((_guard, dirfd, c_name)) => {
-                        let full_path = crate::sys::openat2::proc_fd_path(dirfd, c_name.to_bytes());
-                        match CString::new(full_path) {
-                            Ok(c) => crate::sys::fs::truncate(&c, new_size as i64),
-                            Err(_) => Err(FsError(libc::EINVAL)),
-                        }
-                    }
-                    Err(e) => Err(e),
-                }
-            };
-            if let Err(e) = result {
+            if let Err(e) = crate::sys::io::ftruncate(fd, new_size as i64) {
                 reply.error(Errno::from_i32(e.0));
                 return;
             }
-            if fd >= 0 {
-                if let Err(e) = clear_suid_sgid(fd) {
-                    reply.error(Errno::from_i32(e.0));
-                    return;
-                }
+            if let Err(e) = clear_suid_sgid(fd) {
+                reply.error(Errno::from_i32(e.0));
+                return;
             }
         }
 

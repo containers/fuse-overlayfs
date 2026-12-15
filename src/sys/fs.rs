@@ -259,15 +259,6 @@ pub fn fallocate(fd: RawFd, mode: i32, offset: i64, len: i64) -> FsResult<()> {
     }
 }
 
-pub fn truncate(path: &CStr, length: i64) -> FsResult<()> {
-    let ret = unsafe { libc::truncate(path.as_ptr(), length as _) };
-    if ret < 0 {
-        Err(FsError::last())
-    } else {
-        Ok(())
-    }
-}
-
 pub fn realpath(path: &CStr) -> FsResult<String> {
     let real = unsafe { libc::realpath(path.as_ptr(), std::ptr::null_mut()) };
     if real.is_null() {
