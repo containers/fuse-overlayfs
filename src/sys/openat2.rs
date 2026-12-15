@@ -7,6 +7,7 @@ use crate::error::{FsError, FsResult};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 const RESOLVE_IN_ROOT: u64 = 0x10;
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 
 /// openat2(2) syscall number — 437 on all Linux architectures.
 const SYS_OPENAT2: libc::c_long = libc::SYS_openat2;
@@ -89,18 +90,17 @@ impl AsRawFd for SafeFd {
     }
 }
 
-/// Open a file relative to dirfd, using openat2 with RESOLVE_IN_ROOT to prevent
-/// path traversal attacks. Returns an error if openat2 is not supported.
-pub fn safe_openat(
+fn safe_openat_with_resolve(
     dirfd: RawFd,
     pathname: &[u8],
     flags: libc::c_int,
     mode: libc::mode_t,
+    resolve: u64,
 ) -> FsResult<SafeFd> {
     let c_path = crate::error::cstr_bytes(pathname)?;
 
     let open_flags = flags as u64;
-    let mut ret = syscall_openat2(dirfd, &c_path, open_flags, mode as u64, RESOLVE_IN_ROOT);
+    let mut ret = syscall_openat2(dirfd, &c_path, open_flags, mode as u64, resolve);
     if ret < 0
         && open_flags & libc::O_NOATIME as u64 != 0
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
@@ -112,7 +112,7 @@ pub fn safe_openat(
             &c_path,
             open_flags & !(libc::O_NOATIME as u64),
             mode as u64,
-            RESOLVE_IN_ROOT,
+            resolve,
         );
     }
     if ret >= 0 {
@@ -120,6 +120,34 @@ pub fn safe_openat(
         return Ok(SafeFd(unsafe { OwnedFd::from_raw_fd(ret) }));
     }
     Err(FsError::last())
+}
+
+/// Open a file relative to dirfd, using openat2 with RESOLVE_IN_ROOT to prevent
+/// path traversal attacks. Returns an error if openat2 is not supported.
+pub fn safe_openat(
+    dirfd: RawFd,
+    pathname: &[u8],
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> FsResult<SafeFd> {
+    safe_openat_with_resolve(dirfd, pathname, flags, mode, RESOLVE_IN_ROOT)
+}
+
+/// Open a file relative to dirfd with RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS,
+/// rejecting any symbolic links in either intermediate or trailing components.
+pub fn safe_openat_no_symlinks(
+    dirfd: RawFd,
+    pathname: &[u8],
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> FsResult<SafeFd> {
+    safe_openat_with_resolve(
+        dirfd,
+        pathname,
+        flags,
+        mode,
+        RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS,
+    )
 }
 
 /// Open a trusted path (not user-controlled). Used only for:
@@ -214,4 +242,97 @@ pub fn file_exists_at(dirfd: RawFd, pathname: &[u8]) -> bool {
         return ret == 0;
     }
     ret == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn test_safe_openat_no_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        let outside_file = outside.path().join("target");
+        std::fs::write(&outside_file, b"secret").unwrap();
+
+        let sub_dir = root.path().join("sub");
+        std::fs::create_dir(&sub_dir).unwrap();
+        std::fs::write(sub_dir.join("file"), b"hello").unwrap();
+
+        symlink(&outside_file, root.path().join("link_outside")).unwrap();
+        symlink("sub/file", root.path().join("link_inside")).unwrap();
+        symlink("sub", root.path().join("sub_link")).unwrap();
+
+        let root_fd = open_trusted(
+            root.path().to_str().unwrap(),
+            libc::O_DIRECTORY | libc::O_RDONLY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+
+        assert!(
+            safe_openat_no_symlinks(
+                root_fd.as_raw_fd(),
+                b".",
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0,
+            )
+            .is_ok()
+        );
+        assert!(
+            safe_openat_no_symlinks(
+                root_fd.as_raw_fd(),
+                b"sub/file",
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0,
+            )
+            .is_ok()
+        );
+
+        assert_eq!(
+            safe_openat_no_symlinks(
+                root_fd.as_raw_fd(),
+                b"link_outside",
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0,
+            )
+            .err()
+            .map(|e| e.0),
+            Some(libc::ELOOP)
+        );
+        assert_eq!(
+            safe_openat_no_symlinks(
+                root_fd.as_raw_fd(),
+                b"link_inside",
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0,
+            )
+            .err()
+            .map(|e| e.0),
+            Some(libc::ELOOP)
+        );
+        // O_PATH | O_NOFOLLOW opens the symlink inode itself without following it.
+        let sym_opath = safe_openat_no_symlinks(
+            root_fd.as_raw_fd(),
+            b"link_outside",
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let sym_st = crate::sys::fs::fstat(sym_opath.as_raw_fd()).unwrap();
+        assert_eq!(sym_st.st_mode & libc::S_IFMT, libc::S_IFLNK);
+        assert_eq!(
+            safe_openat_no_symlinks(
+                root_fd.as_raw_fd(),
+                b"sub_link/file",
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0,
+            )
+            .err()
+            .map(|e| e.0),
+            Some(libc::ELOOP)
+        );
+    }
 }
