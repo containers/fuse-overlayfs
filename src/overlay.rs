@@ -1840,8 +1840,15 @@ impl Filesystem for OverlayFs {
                 } else {
                     libc::O_RDONLY
                 };
-            crate::sys::openat2::safe_openat_no_symlinks(layer.ds.root_fd(), &path, open_flags, 0)
-                .ok()
+            match layer.ds.openat(&path, open_flags, 0) {
+                Ok(fd) => Some(fd),
+                // A path-based truncate would follow a trailing symlink.
+                Err(e) if size.is_some() => {
+                    reply.error(Errno::from_i32(e.0));
+                    return;
+                }
+                Err(_) => None,
+            }
         } else {
             None
         };
@@ -1959,19 +1966,9 @@ impl Filesystem for OverlayFs {
                     let result = if fd >= 0 {
                         sxattr::fsetxattr(fd, xattr_name, override_val.as_bytes(), 0)
                     } else {
-                        match safe_parent(layer.ds.root_fd(), &path) {
-                            Ok((_guard, dirfd, c_name)) => {
-                                let full_path =
-                                    crate::sys::openat2::proc_fd_path(dirfd, c_name.to_bytes());
-                                sxattr::lsetxattr(
-                                    &full_path,
-                                    xattr_name,
-                                    override_val.as_bytes(),
-                                    0,
-                                )
-                            }
-                            Err(e) => Err(e),
-                        }
+                        let full_path =
+                            crate::sys::openat2::proc_fd_path(inner.layers[0].ds.root_fd(), &path);
+                        sxattr::lsetxattr(&full_path, xattr_name, override_val.as_bytes(), 0)
                     };
                     if let Err(e) = result {
                         reply.error(Errno::from_i32(e.0));
@@ -1988,14 +1985,9 @@ impl Filesystem for OverlayFs {
                 let result = if fd >= 0 {
                     crate::sys::fs::fchmod(fd, new_mode)
                 } else {
-                    match crate::sys::openat2::safe_openat_no_symlinks(
-                        layer.ds.root_fd(),
-                        &path,
-                        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                        0,
-                    ) {
-                        Ok(opath_fd) => {
-                            crate::sys::fs::fchmod_opath(opath_fd.as_raw_fd(), new_mode)
+                    match safe_parent(layer.ds.root_fd(), &path) {
+                        Ok((_guard, dirfd, c_name)) => {
+                            crate::sys::fs::fchmodat(dirfd, &c_name, new_mode, 0)
                         }
                         Err(e) => Err(e),
                     }
@@ -2035,31 +2027,11 @@ impl Filesystem for OverlayFs {
         }
 
         if let Some(new_size) = size {
-            let opened_fd;
-            let target_fd = if fd >= 0 {
-                fd
-            } else {
-                match crate::sys::openat2::safe_openat_no_symlinks(
-                    layer.ds.root_fd(),
-                    &path,
-                    libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                    0,
-                ) {
-                    Ok(sfd) => {
-                        opened_fd = sfd;
-                        opened_fd.as_raw_fd()
-                    }
-                    Err(e) => {
-                        reply.error(Errno::from_i32(e.0));
-                        return;
-                    }
-                }
-            };
-            if let Err(e) = crate::sys::io::ftruncate(target_fd, new_size as i64) {
+            if let Err(e) = crate::sys::io::ftruncate(fd, new_size as i64) {
                 reply.error(Errno::from_i32(e.0));
                 return;
             }
-            if let Err(e) = clear_suid_sgid(target_fd) {
+            if let Err(e) = clear_suid_sgid(fd) {
                 reply.error(Errno::from_i32(e.0));
                 return;
             }
