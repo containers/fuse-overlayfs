@@ -2793,14 +2793,32 @@ impl Filesystem for OverlayFs {
             return;
         }
 
-        let src_id = match inner.do_lookup_file(ino, None, &self.config) {
+        // An open file whose last name was removed is only kept as the
+        // unlinked node of its inode, as getattr finds it.
+        let src_id = inner.do_lookup_file(ino, None, &self.config);
+        let src_id = match src_id.or_else(|| inner.inodes.unlinked_node(ino)) {
             Some(id) => id,
             None => {
                 reply.error(Errno::ENOENT);
                 return;
             }
         };
-        if let Err(e) = inner.get_node_up(src_id) {
+        // A removed name that is still open has no path in the upper layer,
+        // only its copy in the workdir: link from there. do_rm copied it up
+        // before hiding it, so there is nothing to copy up here.
+        let hidden_src = match inner.nodes.get(&src_id) {
+            Some(n) if n.hidden => match n.hidden_path.as_deref() {
+                Some(name) if n.layer_idx == 0 => Some((n.hidden_dirfd, name.to_owned())),
+                _ => {
+                    reply.error(Errno::ENOENT);
+                    return;
+                }
+            },
+            _ => None,
+        };
+        if hidden_src.is_none()
+            && let Err(e) = inner.get_node_up(src_id)
+        {
             reply.error(Errno::from_i32(e.0));
             return;
         }
@@ -2834,14 +2852,6 @@ impl Filesystem for OverlayFs {
         // Delete any whiteout at the destination
         let _ = whiteout::delete_whiteout(upper_fd, None, &dparent_path, newname_bytes);
 
-        // Safely resolve both source and destination parents
-        let (_src_guard, src_dirfd, c_old) = match safe_parent(upper_fd, &src_path) {
-            Ok(v) => v,
-            Err(e) => {
-                reply.error(Errno::from_i32(e.0));
-                return;
-            }
-        };
         let (_dst_guard, dst_dirfd, c_new_link) = match safe_parent(upper_fd, &new_path) {
             Ok(v) => v,
             Err(e) => {
@@ -2849,7 +2859,17 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
-        if let Err(e) = crate::sys::fs::linkat(src_dirfd, &c_old, dst_dirfd, &c_new_link, 0) {
+        let linked = match hidden_src {
+            // The hidden name is a counter directly in the workdir, with
+            // no directory components to resolve.
+            Some((hidden_dirfd, name)) => crate::error::cstr(&name).and_then(|c_old| {
+                crate::sys::fs::linkat(hidden_dirfd, &c_old, dst_dirfd, &c_new_link, 0)
+            }),
+            None => safe_parent(upper_fd, &src_path).and_then(|(_src_guard, src_dirfd, c_old)| {
+                crate::sys::fs::linkat(src_dirfd, &c_old, dst_dirfd, &c_new_link, 0)
+            }),
+        };
+        if let Err(e) = linked {
             reply.error(Errno::from_i32(e.0));
             return;
         }

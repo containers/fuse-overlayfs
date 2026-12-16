@@ -676,4 +676,57 @@ test "$(cat merged/h/b)" = "y"
 umount merged
 rm -rf lower upper workdir merged
 
+# ========================================
+# Test 24: link an open, removed file whose other name was never looked up
+# ========================================
+echo "=== Test 24: link an open, removed file whose other name was never looked up ==="
+mkdir -p lower upper/d1 upper/d2 workdir merged
+
+echo x > upper/d1/a
+ln upper/d1/a upper/d2/b
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,timeout=0 merged
+exec 9<merged/d1/a
+rm merged/d1/a
+# linkat with AT_SYMLINK_FOLLOW on the fd, ln -L would resolve the link text
+python3 -c "import os; os.link('/proc/self/fd/9', 'merged/d1/c', follow_symlinks=True)"
+test "$(cat merged/d1/c)" = "x"
+test "$(stat -c %h merged/d1/c)" = "2"
+test "$(stat -L -c %h /proc/self/fd/9)" = "2"
+test "$(stat -c %h upper/d1/c)" = "3"
+exec 9<&-
+
+umount merged
+# Only the two visible names are left once the file is closed
+test "$(stat -c %h upper/d1/c)" = "2"
+test -z "$(find workdir -type f)"
+rm -rf lower upper workdir merged
+
+# ========================================
+# Test 25: link an open, removed file to the name of its workdir copy
+# ========================================
+echo "=== Test 25: link an open, removed file to the name of its workdir copy ==="
+mkdir -p lower upper/d1 upper/d2 workdir merged
+
+# The other name keeps a link count the kernel lets linkat use
+echo x > upper/d1/a
+ln upper/d1/a upper/d2/b
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,timeout=0 merged
+exec 9<merged/d1/a
+rm merged/d1/a
+# The removed file is kept in the workdir, under a numeric name
+n=$(find workdir -type f -printf '%f\n')
+test "$(echo "$n" | wc -l)" = "1"
+python3 -c "import os, sys; os.link('/proc/self/fd/9', 'merged/' + sys.argv[1], follow_symlinks=True)" "$n"
+ls merged | grep -qx "$n"
+test "$(stat -L -c %h /proc/self/fd/9)" = "2"
+rm "merged/$n"
+test ! -e "upper/$n"
+test "$(stat -L -c %h /proc/self/fd/9)" = "1"
+exec 9<&-
+
+umount merged
+rm -rf lower upper workdir merged
+
 echo "All hard link tests passed!"
