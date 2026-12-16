@@ -170,6 +170,89 @@ static gid_t overflow_gid;
 
 static struct ovl_ino dummy_ino;
 
+/* Hidden workdir copies of removed files that are still open, counted by
+   the inode on disk. node_free has no access to ovl_data. */
+struct hidden_link
+{
+  ino_t ino;
+  dev_t dev;
+  size_t count;
+};
+
+static Hash_table *hidden_links;
+
+static size_t
+hidden_link_hasher (const void *p, size_t s)
+{
+  const struct hidden_link *h = p;
+
+  return (h->ino ^ h->dev) % s;
+}
+
+static bool
+hidden_link_compare (const void *p1, const void *p2)
+{
+  const struct hidden_link *h1 = p1;
+  const struct hidden_link *h2 = p2;
+
+  return h1->ino == h2->ino && h1->dev == h2->dev;
+}
+
+static size_t
+hidden_link_count (ino_t ino, dev_t dev)
+{
+  struct hidden_link key = { .ino = ino, .dev = dev };
+  struct hidden_link *h;
+
+  if (hidden_links == NULL)
+    return 0;
+  h = hash_lookup (hidden_links, &key);
+  return h ? h->count : 0;
+}
+
+static bool
+hidden_link_add (ino_t ino, dev_t dev)
+{
+  struct hidden_link key = { .ino = ino, .dev = dev };
+  struct hidden_link *h;
+
+  if (hidden_links == NULL)
+    return false;
+  h = hash_lookup (hidden_links, &key);
+  if (h)
+    {
+      h->count++;
+      return true;
+    }
+  h = malloc (sizeof (*h));
+  if (h == NULL)
+    return false;
+  *h = key;
+  h->count = 1;
+  if (hash_insert (hidden_links, h) == NULL)
+    {
+      free (h);
+      return false;
+    }
+  return true;
+}
+
+static void
+hidden_link_remove (ino_t ino, dev_t dev)
+{
+  struct hidden_link key = { .ino = ino, .dev = dev };
+  struct hidden_link *h;
+
+  if (hidden_links == NULL)
+    return;
+  h = hash_lookup (hidden_links, &key);
+  if (h && --h->count == 0)
+    {
+      hash_remove (hidden_links, h);
+      free (h);
+    }
+}
+
 struct stats_s
 {
   size_t nodes;
@@ -980,6 +1063,10 @@ get_st_ino (const struct ovl_node *node, const struct ovl_data *data)
 
   uint64_t ino;
 
+  /* A file handle of the hidden copy is not the one reported so far. */
+  if (node->hidden && node->saved_st_ino_known)
+    return node->saved_st_ino;
+
   if (data->ino_passthrough)
     ino = node->tmp_ino;
   else if (data->nfs_filehandles)
@@ -993,12 +1080,22 @@ get_st_ino (const struct ovl_node *node, const struct ovl_data *data)
   return ino;
 }
 
+/* Keep the st_ino of a node that is about to be copied up and hidden. */
+static void
+node_save_st_ino (struct ovl_node *node, const struct ovl_data *data)
+{
+  node->saved_st_ino = get_st_ino (node, data);
+  node->saved_st_ino_known = 1;
+}
+
 static int
 rpl_stat (fuse_req_t req, struct ovl_node *node, int fd, const char *path, struct stat *st_in, struct stat *st)
 {
   int ret = 0;
   struct ovl_layer *l = node->layer;
   struct ovl_data *data = ovl_data (req);
+  ino_t real_ino;
+  dev_t real_dev;
 
   if (st_in)
     memcpy (st, st_in, sizeof (*st));
@@ -1007,6 +1104,9 @@ rpl_stat (fuse_req_t req, struct ovl_node *node, int fd, const char *path, struc
 
   if (ret < 0)
     return ret;
+
+  real_ino = st->st_ino;
+  real_dev = st->st_dev;
 
   st->st_uid = find_mapping (st->st_uid, data, true, true);
   st->st_gid = find_mapping (st->st_gid, data, true, false);
@@ -1033,13 +1133,23 @@ rpl_stat (fuse_req_t req, struct ovl_node *node, int fd, const char *path, struc
 
       node->n_links = st->st_nlink;
     }
+  else if (node->layer == get_upper_layer (data))
+    {
+      size_t hidden = hidden_link_count (real_ino, real_dev);
+
+      /* Every upper name is visible, but not all of them may be loaded, so
+         trust the link count on disk. Only the copies of removed names in
+         the workdir do not count. */
+      st->st_nlink = st->st_nlink > hidden ? st->st_nlink - hidden : 0;
+    }
   else
     {
       struct ovl_node *n;
 
       st->st_nlink = 0;
       for (n = node->ino->node; n; n = n->next_link)
-        st->st_nlink++;
+        if (! n->hidden)
+          st->st_nlink++;
     }
 
   return ret;
@@ -1091,6 +1201,8 @@ node_free (void *p)
 
   if (n->do_unlink)
     unlinkat (n->hidden_dirfd, n->path, 0);
+  if (n->hidden_counted)
+    hidden_link_remove (n->hidden_ino, n->hidden_dev);
   if (n->do_rmdir)
     unlinkat (n->hidden_dirfd, n->path, AT_REMOVEDIR);
 
@@ -1166,6 +1278,8 @@ static int
 hide_node (struct ovl_data *lo, struct ovl_node *node, bool unlink_src)
 {
   cleanup_free char *newpath = NULL;
+  struct stat st = { 0 };
+  bool counted = false;
   int ret;
 
   ret = asprintf (&newpath, "%lu", get_next_wd_counter ());
@@ -1173,6 +1287,20 @@ hide_node (struct ovl_data *lo, struct ovl_node *node, bool unlink_src)
     return ret;
 
   assert (node->layer == get_upper_layer (lo));
+
+  /* Count the hidden copy before moving the file, so that running out of
+     memory cannot leave an open file with an uncounted link. */
+  if (! node_dirp (node))
+    {
+      if (fstatat (node_dirfd (node), node->path, &st, AT_SYMLINK_NOFOLLOW) < 0)
+        return -1;
+      if (! hidden_link_add (st.st_ino, st.st_dev))
+        {
+          errno = ENOMEM;
+          return -1;
+        }
+      counted = true;
+    }
 
   if (unlink_src)
     {
@@ -1211,7 +1339,7 @@ hide_node (struct ovl_data *lo, struct ovl_node *node, bool unlink_src)
                      since the file is not yet moved, creating a whiteout would fail on
                      the mknodat call.  */
                   if (create_whiteout (lo, node->parent, node->name, true, false) < 0)
-                    return -1;
+                    goto fail;
                 }
             }
         }
@@ -1219,7 +1347,7 @@ hide_node (struct ovl_data *lo, struct ovl_node *node, bool unlink_src)
       if (! moved)
         {
           if (renameat (node_dirfd (node), node->path, lo->workdir_fd, newpath) < 0)
-            return -1;
+            goto fail;
         }
     }
   else
@@ -1232,7 +1360,7 @@ hide_node (struct ovl_data *lo, struct ovl_node *node, bool unlink_src)
       else
         {
           if (linkat (node_dirfd (node), node->path, lo->workdir_fd, newpath, 0) < 0)
-            return -1;
+            goto fail;
         }
     }
   drop_node_from_ino (lo->inodes, node);
@@ -1249,9 +1377,32 @@ hide_node (struct ovl_data *lo, struct ovl_node *node, bool unlink_src)
 
   if (node_dirp (node))
     node->do_rmdir = 1;
+  else if (node->ino == NULL)
+    {
+      /* Another name still holds the inode, so nothing reaches this copy.
+         Drop it now, an open directory stream can keep the node around
+         and the extra link would show up in st_nlink. */
+      unlinkat (lo->workdir_fd, node->path, 0);
+      hidden_link_remove (st.st_ino, st.st_dev);
+    }
   else
-    node->do_unlink = 1;
+    {
+      node->do_unlink = 1;
+      node->hidden_ino = st.st_ino;
+      node->hidden_dev = st.st_dev;
+      node->hidden_counted = 1;
+    }
   return 0;
+
+fail:
+  if (counted)
+    {
+      int saved_errno = errno;
+
+      hidden_link_remove (st.st_ino, st.st_dev);
+      errno = saved_errno;
+    }
+  return -1;
 }
 
 static size_t
@@ -1290,14 +1441,56 @@ node_compare (const void *n1, const void *n2)
   return strcmp (node1->name, node2->name) == 0 ? true : false;
 }
 
+/* Move a node into another inode group, freeing its old group if empty. */
+static void
+node_move_to_ino (struct ovl_data *lo, struct ovl_node *n, struct ovl_ino *target)
+{
+  struct ovl_ino *old = n->ino;
+  struct ovl_node **link;
+
+  if (old == target || old == NULL || old == &dummy_ino || target == NULL || target == &dummy_ino)
+    return;
+
+  for (link = &old->node; *link; link = &(*link)->next_link)
+    if (*link == n)
+      {
+        *link = n->next_link;
+        break;
+      }
+
+  if (old->node == NULL && old->lookups == 0)
+    {
+      if (hash_lookup (lo->inodes, old) == old)
+        hash_remove (lo->inodes, old);
+      stats.inodes--;
+      free (old);
+    }
+
+  n->next_link = NULL;
+  for (link = &target->node; *link; link = &(*link)->next_link)
+    ;
+  *link = n;
+  n->ino = target;
+}
+
 static struct ovl_node *
 register_inode (struct ovl_data *lo, struct ovl_node *n, mode_t mode)
 {
   struct ovl_ino key;
   struct ovl_ino *ino = NULL;
 
-  key.ino = n->tmp_ino;
-  key.dev = n->tmp_dev;
+  /* Group upper files by the file on disk. Their origin is shared by
+     independent copy-ups of lower hard links. */
+  if (n->backing_known)
+    {
+      key.ino = n->backing_ino;
+      key.dev = n->backing_dev;
+    }
+  else
+    {
+      key.ino = n->tmp_ino;
+      key.dev = n->tmp_dev;
+    }
 
   /* Already registered.  */
   if (n->ino)
@@ -1310,7 +1503,9 @@ register_inode (struct ovl_data *lo, struct ovl_node *n, mode_t mode)
 
       for (it = ino->node; it; it = it->next_link)
         {
-          if (node_dirp (it) || strcmp (n->path, it->path) == 0)
+          /* The path of a hidden node is its name in the workdir, which
+             can match an unrelated path in the upper layer.  */
+          if (node_dirp (it) || (! it->hidden && strcmp (n->path, it->path) == 0))
             {
               node_free (n);
               return it;
@@ -1327,8 +1522,8 @@ register_inode (struct ovl_data *lo, struct ovl_node *n, mode_t mode)
           if (new_ino == NULL)
             return NULL;
 
-          new_ino->ino = n->tmp_ino;
-          new_ino->dev = n->tmp_dev;
+          new_ino->ino = key.ino;
+          new_ino->dev = key.dev;
           new_ino->node = n;
           new_ino->mode = mode;
           new_ino->underlying_hardlink = true;
@@ -1356,8 +1551,8 @@ register_inode (struct ovl_data *lo, struct ovl_node *n, mode_t mode)
   if (ino == NULL)
     return NULL;
 
-  ino->ino = n->tmp_ino;
-  ino->dev = n->tmp_dev;
+  ino->ino = key.ino;
+  ino->dev = key.dev;
   ino->node = n;
   n->ino = ino;
   ino->mode = mode;
@@ -1556,6 +1751,111 @@ safe_read_xattr (char **ret, int sfd, const char *name, size_t initial_size)
   return s;
 }
 
+/* Remember the inode on disk of an upper file, before origin xattrs
+   redirect tmp_ino to the file it was copied up from. */
+static void
+node_set_backing (struct ovl_node *n, struct ovl_layer *it, struct ovl_layer *layer, bool dir_p, const struct stat *st)
+{
+  if (it != layer || layer->low || dir_p)
+    return;
+  n->backing_ino = st->st_ino;
+  n->backing_dev = st->st_dev;
+  n->backing_known = 1;
+}
+
+/* Whether two nodes are names of the same file.  Independent copy-ups of
+   lower hard links share their origin, so compare the upper files.  */
+static bool
+node_same_file (const struct ovl_node *a, const struct ovl_node *b)
+{
+  if (a->backing_known && b->backing_known)
+    return a->backing_ino == b->backing_ino && a->backing_dev == b->backing_dev;
+  return a->tmp_ino == b->tmp_ino && a->tmp_dev == b->tmp_dev;
+}
+
+/* After a copy-up, the inode of the node is indexed by its upper file, as
+   a new lookup of another name of that file does.  The ovl_ino is kept, so
+   its FUSE inode number and lookup count do not change.
+
+   Moving it to another key needs an insertion into the inode table, which
+   can fail.  node_rekey_prepare does that insertion with PROBE before the
+   copy-up is published, so that node_rekey_commit cannot fail: removing
+   PROBE leaves room in the table for the inode under the same key.  */
+struct rekey
+{
+  struct ovl_ino probe;
+  bool prepared;
+};
+
+/* Returns -1 with errno set if the table cannot take the new key.  */
+static int
+node_rekey_prepare (struct ovl_data *lo, struct ovl_node *node, const struct stat *st, struct rekey *r)
+{
+  struct ovl_ino *ino = node->ino;
+
+  r->prepared = false;
+
+  if (ino == NULL || ino == &dummy_ino)
+    return 0;
+  if (ino->ino == st->st_ino && ino->dev == st->st_dev)
+    return 0;
+  /* Other names in the group are still other files.  */
+  if (ino->node != node || node->next_link != NULL)
+    return 0;
+
+  memset (&r->probe, 0, sizeof (r->probe));
+  r->probe.ino = st->st_ino;
+  r->probe.dev = st->st_dev;
+  /* The upper file is already known under another inode.  */
+  if (hash_lookup (lo->inodes, &r->probe) != NULL)
+    return 0;
+
+  if (hash_insert (lo->inodes, &r->probe) == NULL)
+    {
+      errno = ENOMEM;
+      return -1;
+    }
+  r->prepared = true;
+  return 0;
+}
+
+static void
+node_rekey_cancel (struct ovl_data *lo, struct rekey *r)
+{
+  if (! r->prepared)
+    return;
+  hash_remove (lo->inodes, &r->probe);
+  r->prepared = false;
+}
+
+static void
+node_rekey_commit (struct ovl_data *lo, struct ovl_node *node, struct rekey *r)
+{
+  struct ovl_ino *ino = node->ino;
+
+  if (! r->prepared)
+    return;
+
+  /* The table never shrinks (default tuning) and removing an entry keeps
+     its overflow slot for reuse, so after the probe is gone the insertion
+     below needs neither a rehash nor an allocation.  */
+  hash_remove (lo->inodes, &r->probe);
+  r->prepared = false;
+  if (hash_lookup (lo->inodes, ino) == ino)
+    hash_remove (lo->inodes, ino);
+  ino->ino = r->probe.ino;
+  ino->dev = r->probe.dev;
+  if (hash_insert (lo->inodes, ino) == NULL)
+    {
+      /* Cannot happen, see above.  Keep the inode findable by its old key
+         rather than leaving it out of the table.  */
+      ino->ino = node->tmp_ino;
+      ino->dev = node->tmp_dev;
+      if (hash_insert (lo->inodes, ino) == NULL)
+        return;
+    }
+}
+
 static struct ovl_node *
 make_ovl_node (struct ovl_data *lo, const char *path, struct ovl_layer *layer, const char *name, ino_t ino, dev_t dev, bool dir_p, struct ovl_node *parent, bool fast_ino_check)
 {
@@ -1649,6 +1949,7 @@ make_ovl_node (struct ovl_data *lo, const char *path, struct ovl_layer *layer, c
             {
               if (it->ds->statat (it, npath, &st, AT_SYMLINK_NOFOLLOW, STATX_TYPE | STATX_MODE | STATX_INO) == 0)
                 {
+                  node_set_backing (ret, it, layer, dir_p, &st);
                   if (has_origin)
                     {
                       ret->tmp_ino = st.st_ino;
@@ -1665,6 +1966,7 @@ make_ovl_node (struct ovl_data *lo, const char *path, struct ovl_layer *layer, c
           /* It is an open FD, stat the file and read the origin xattrs.  */
           if (it->ds->fstat (it, fd, npath, STATX_TYPE | STATX_MODE | STATX_INO, &st) == 0)
             {
+              node_set_backing (ret, it, layer, dir_p, &st);
               if (has_origin)
                 {
                   ret->tmp_ino = st.st_ino;
@@ -3280,6 +3582,9 @@ copyup (struct ovl_data *lo, struct ovl_node *node)
   char wd_tmp_file_name[32];
   static bool support_reflinks = true;
   bool data_copied = false;
+  struct rekey rekey = { .prepared = false };
+  struct stat ust;
+  bool have_ust = false;
   mode_t mode;
 
   sprintf (wd_tmp_file_name, "%lu", get_next_wd_counter ());
@@ -3334,6 +3639,21 @@ copyup (struct ovl_data *lo, struct ovl_node *node)
       ret = symlinkat (p, get_upper_layer (lo)->fd, node->path);
       if (ret < 0)
         goto exit;
+      {
+        struct ovl_layer *upper = get_upper_layer (lo);
+
+        ret = upper->ds->statat (upper, node->path, &ust, AT_SYMLINK_NOFOLLOW, STATX_INO);
+        if (ret == 0)
+          ret = node_rekey_prepare (lo, node, &ust, &rekey);
+        if (ret < 0)
+          {
+            saved_errno = errno;
+            unlinkat (upper->fd, node->path, 0);
+            errno = saved_errno;
+            goto exit;
+          }
+        have_ust = true;
+      }
       goto success;
     }
 
@@ -3411,6 +3731,16 @@ copyup (struct ovl_data *lo, struct ovl_node *node)
   if (ret < 0)
     goto exit;
 
+  /* Make sure the inode can be indexed by the upper file before it shows
+     up there.  */
+  ret = fstat (dfd, &ust);
+  if (ret < 0)
+    goto exit;
+  ret = node_rekey_prepare (lo, node, &ust, &rekey);
+  if (ret < 0)
+    goto exit;
+  have_ust = true;
+
   /* Finally, move the file to its destination.  */
   ret = renameat (lo->workdir_fd, wd_tmp_file_name, get_upper_layer (lo)->fd, node->path);
   if (ret < 0)
@@ -3431,8 +3761,17 @@ success:
 
   node->layer = get_upper_layer (lo);
 
+  if (have_ust)
+    {
+      struct ovl_layer *upper = get_upper_layer (lo);
+
+      node_set_backing (node, upper, upper, false, &ust);
+      node_rekey_commit (lo, node, &rekey);
+    }
+
 exit:
   saved_errno = errno;
+  node_rekey_cancel (lo, &rekey);
   if (ret < 0)
     unlinkat (lo->workdir_fd, wd_tmp_file_name, 0);
   errno = saved_errno;
@@ -3608,6 +3947,8 @@ do_rm (fuse_req_t req, fuse_ino_t parent, const char *name, bool dirp)
       fuse_reply_err (req, errno);
       return;
     }
+
+  node_save_st_ino (node, lo);
 
   /* If the node is still accessible then be sure we
      can write to it.  Fix it to be done when a write is
@@ -4427,6 +4768,9 @@ ovl_setattr (fuse_req_t req, fuse_ino_t ino, struct stat *attr, int to_set, stru
         }
     }
 
+  /* do_getattr reads the inode tables, which other requests modify. */
+  l = enter_big_lock ();
+
   if (do_getattr (req, &e, node, fd, path) < 0)
     {
       fuse_reply_err (req, errno);
@@ -4447,7 +4791,7 @@ ovl_link (fuse_req_t req, fuse_ino_t ino, fuse_ino_t newparent, const char *newn
 {
   cleanup_lock int l = enter_big_lock ();
   struct ovl_data *lo = ovl_data (req);
-  struct ovl_node *node, *newparentnode, *destnode;
+  struct ovl_node *node, *newparentnode, *destnode, *src;
   cleanup_free char *path = NULL;
   int ret;
   struct fuse_entry_param e;
@@ -4469,12 +4813,27 @@ ovl_link (fuse_req_t req, fuse_ino_t ino, fuse_ino_t newparent, const char *newn
       return;
     }
 
+  /* A removed name lives in the workdir, prefer a visible name of the
+     same file. */
+  if (node->hidden && node->ino)
+    {
+      struct ovl_node *it;
+
+      for (it = node->ino->node; it; it = it->next_link)
+        if (! it->hidden)
+          {
+            node = it;
+            break;
+          }
+    }
+
   node = get_node_up (lo, node);
   if (node == NULL)
     {
       fuse_reply_err (req, errno);
       return;
     }
+  src = node;
 
   newparentnode = do_lookup_file (lo, newparent, NULL);
   if (newparentnode == NULL || newparentnode->whiteout)
@@ -4512,7 +4871,11 @@ ovl_link (fuse_req_t req, fuse_ino_t ino, fuse_ino_t newparent, const char *newn
       return;
     }
 
-  ret = direct_linkat (get_upper_layer (lo), node->path, path, 0);
+  /* With no visible name left, link from the copy in the workdir. */
+  if (node->hidden)
+    ret = linkat (node_dirfd (node), node->path, get_upper_layer (lo)->fd, path, 0);
+  else
+    ret = direct_linkat (get_upper_layer (lo), node->path, path, 0);
   if (ret < 0)
     {
       fuse_reply_err (req, errno);
@@ -4528,12 +4891,25 @@ ovl_link (fuse_req_t req, fuse_ino_t ino, fuse_ino_t newparent, const char *newn
   if (destnode && ! destnode->whiteout)
     node->last_layer = get_upper_layer (lo);
 
+  /* make_ovl_node got the inode of the source and did not stat the new
+     name, so take the file on disk from the source.  */
+  if (src->backing_known)
+    {
+      node->backing_ino = src->backing_ino;
+      node->backing_dev = src->backing_dev;
+      node->backing_known = 1;
+    }
+
   node = insert_node (newparentnode, node, true);
   if (node == NULL)
     {
       fuse_reply_err (req, ENOMEM);
       return;
     }
+
+  /* The new name is the same file, so it shares the inode of the source,
+     which can differ from the group its origin maps to. */
+  node_move_to_ino (lo, node, src->ino);
 
   memset (&e, 0, sizeof (e));
 
@@ -4891,7 +5267,7 @@ ovl_rename_direct (fuse_req_t req, fuse_ino_t parent, const char *name,
       size_t destnode_whiteouts = 0;
 
       errno = EINVAL;
-      if (! destnode->whiteout && destnode->tmp_ino == node->tmp_ino && destnode->tmp_dev == node->tmp_dev)
+      if (! destnode->whiteout && node_same_file (destnode, node))
         goto error;
 
       destnode_is_whiteout = destnode->whiteout;
@@ -4924,6 +5300,8 @@ ovl_rename_direct (fuse_req_t req, fuse_ino_t parent, const char *name,
 
       if (destnode && ! destnode_is_whiteout)
         {
+          node_save_st_ino (destnode, lo);
+
           /* If the node is still accessible then be sure we
              can write to it.  Fix it to be done when a write is
              really done, not now.  */
@@ -6058,6 +6436,9 @@ main (int argc, char *argv[])
     }
 
   lo.inodes = hash_initialize (2048, NULL, node_inode_hasher, node_inode_compare, inode_free);
+  hidden_links = hash_initialize (16, NULL, hidden_link_hasher, hidden_link_compare, free);
+  if (lo.inodes == NULL || hidden_links == NULL)
+    error (EXIT_FAILURE, errno, "cannot allocate inode tables");
 
   lo.root = load_dir (&lo, NULL, lo.layers, ".", "");
   if (lo.root == NULL)
@@ -6139,6 +6520,8 @@ err_out1:
   node_mark_all_free (lo.root);
 
   hash_free (lo.inodes);
+  hash_free (hidden_links);
+  hidden_links = NULL;
 
   plugin_free_all (lo.plugins_ctx);
 

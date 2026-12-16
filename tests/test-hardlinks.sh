@@ -5,8 +5,10 @@
 set -xeuo pipefail
 
 cleanup() {
+    exec 7<&- 8<&- 9<&-
     cd /
     umount "$MERGED" 2>/dev/null || true
+    umount "$TESTDIR/lower" 2>/dev/null || true
     rm -rf "$TESTDIR"
 }
 
@@ -278,5 +280,353 @@ test "$(stat -c %a merged2/d/a)" = "644"
 
 umount merged2
 rm -rf l1 upper1 upper2 workdir1 workdir2 merged1 merged2
+
+# ========================================
+# Test 13: nlink of an open, unlinked file
+# ========================================
+echo "=== Test 13: nlink of an open, unlinked file ==="
+mkdir -p lower upper workdir merged
+
+echo lower > lower/lowerfile
+echo lower > lower/lowerfile2
+mkdir -p upper/d1 upper/d2
+echo z > upper/d1/f
+ln upper/d1/f upper/d2/f
+mkdir -p upper/d3 upper/e upper/g upper/x/y/z
+echo w > upper/d3/a
+echo v > upper/e/a
+ln upper/e/a upper/g/b
+ln upper/e/a upper/x/y/z/c
+ln upper/d3/a upper/d3/b
+ln upper/d3/a upper/d3/c
+
+# timeout=0: newer kernels drop nlink locally on unlink and would answer
+# stat from their attribute cache without asking us
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,timeout=0 merged
+
+echo x > merged/single
+exec 9<merged/single
+rm merged/single
+test "$(stat -L -c %h /proc/self/fd/9)" = "0"
+exec 9<&-
+
+exec 9<merged/lowerfile
+rm merged/lowerfile
+test "$(stat -L -c %h /proc/self/fd/9)" = "0"
+exec 9<&-
+
+echo y > merged/multi_a
+ln merged/multi_a merged/multi_b
+exec 9<merged/multi_a
+rm merged/multi_a
+test "$(stat -L -c %h /proc/self/fd/9)" = "1"
+test "$(stat -c %h merged/multi_b)" = "1"
+exec 9<&-
+
+# The remaining link d2/f was only looked up after the unlink
+exec 9<merged/d1/f
+rm merged/d1/f
+test "$(stat -L -c %h /proc/self/fd/9)" = "1"
+test "$(stat -c %h merged/d2/f)" = "1"
+exec 8<merged/d2/f
+rm merged/d2/f
+test "$(stat -L -c %h /proc/self/fd/9)" = "0"
+test "$(stat -L -c %h /proc/self/fd/8)" = "0"
+exec 8<&- 9<&-
+
+# Links in directories that were never loaded count too
+test "$(stat -c %h merged/e/a)" = "3"
+exec 9<merged/e/a
+rm merged/e/a
+test "$(stat -L -c %h /proc/self/fd/9)" = "2"
+test "$(stat -c %h merged/g/b)" = "2"
+exec 9<&-
+
+# A link made after a copy-up is another name of the same file
+ln merged/lowerfile2 merged/lowerlink
+exec 9<merged/lowerfile2
+rm merged/lowerfile2
+test "$(stat -c %h merged/lowerlink)" = "1"
+test "$(stat -L -c %h /proc/self/fd/9)" = "1"
+exec 8<merged/lowerlink
+rm merged/lowerlink
+test "$(stat -L -c %h /proc/self/fd/9)" = "0"
+test "$(stat -L -c %h /proc/self/fd/8)" = "0"
+exec 8<&- 9<&-
+
+# An open directory stream must not keep extra links around
+stat merged/d3/a merged/d3/b merged/d3/c > /dev/null
+exec 9<merged/d3/a
+exec 7<merged/d3
+# Read the entries through fd 7, so the stream holds them
+python3 -c 'import os; os.listdir(7)'
+rm merged/d3/a merged/d3/b merged/d3/c
+test "$(stat -L -c %h /proc/self/fd/9)" = "0"
+exec 7<&- 9<&-
+
+umount merged
+rm -rf lower upper workdir merged
+
+# ========================================
+# Test 14: copied-up lower hardlinks after a remount
+# ========================================
+echo "=== Test 14: copied-up lower hardlinks after a remount ==="
+mkdir -p lower/h upper workdir merged
+
+echo x > lower/h/a
+ln lower/h/a lower/h/b
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,timeout=0 merged
+chmod 600 merged/h/a
+chmod 600 merged/h/b
+umount merged
+
+# a and b are now separate upper files with the same origin. static_nlink
+# keeps h unloaded, so b is only looked up after the unlink.
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,timeout=0,static_nlink merged
+exec 9<merged/h/a
+rm merged/h/a
+test "$(stat -c %h merged/h/b)" = "1"
+test "$(stat -L -c %h /proc/self/fd/9)" = "0"
+exec 9<&-
+
+umount merged
+rm -rf lower upper workdir merged
+
+# ========================================
+# Test 15: link to a lower hardlink while the other one is open
+# ========================================
+echo "=== Test 15: link to a lower hardlink while the other one is open ==="
+mkdir -p lower upper workdir merged
+
+echo x > lower/a
+ln lower/a lower/b
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,timeout=0,static_nlink merged
+
+exec 8<merged/a
+exec 9<merged/b
+ln merged/b merged/c
+rm merged/a merged/b
+test "$(stat -c %h merged/c)" = "1"
+test "$(stat -L -c %h /proc/self/fd/9)" = "1"
+test "$(stat -L -c %h /proc/self/fd/8)" = "0"
+exec 8<&- 9<&-
+
+umount merged
+rm -rf lower upper workdir merged
+
+# ========================================
+# Test 16: copied-up lower hardlinks and a link to one, after a remount
+# ========================================
+echo "=== Test 16: copied-up lower hardlinks and a link to one, after a remount ==="
+mkdir -p lower/h upper workdir merged
+
+echo x > lower/h/a
+ln lower/h/a lower/h/b
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir merged
+chmod 600 merged/h/a
+chmod 600 merged/h/b
+ln merged/h/b merged/h/c
+umount merged
+
+# static_nlink keeps h unloaded, so a, b and c are looked up one by one
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,timeout=0,static_nlink merged
+test "$(stat -c %h merged/h/a)" = "1"
+test "$(stat -c %h merged/h/b)" = "2"
+test "$(stat -c %h merged/h/c)" = "2"
+# flock only conflicts on the same inode: b and c are one, a is another
+flock -n merged/h/a -c 'flock -n merged/h/b true'
+if flock -n merged/h/b -c 'flock -n merged/h/c true'; then false; fi
+
+umount merged
+rm -rf lower upper workdir merged
+
+# ========================================
+# Test 17: nlink in the reply to link while a removed name is open
+# ========================================
+echo "=== Test 17: nlink in the reply to link while a removed name is open ==="
+mkdir -p lower upper/d1 upper/d2 workdir merged
+
+echo x > upper/d1/a
+ln upper/d1/a upper/d2/b
+
+# A long timeout, so stat is answered from the attributes of the reply
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,timeout=10 merged
+exec 9<merged/d1/a
+rm merged/d1/a
+ln merged/d2/b merged/d2/c
+test "$(stat -c %h merged/d2/c)" = "2"
+exec 9<&-
+
+umount merged
+rm -rf lower upper workdir merged
+
+# ========================================
+# Test 18: readdir from a handle opened before an open file was removed
+# ========================================
+echo "=== Test 18: readdir from a handle opened before an open file was removed ==="
+mkdir -p lower upper/d workdir merged
+
+echo x > upper/d/a
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,timeout=0 merged
+exec 7<merged/d
+exec 9<merged/d/a
+rm merged/d/a
+# Read the directory through the handle opened before the unlink
+python3 -c 'import os; os.listdir(7)'
+setfattr -n user.probe -v 1 /proc/self/fd/9 2>/dev/null || true
+test "$(stat -L -c %h /proc/self/fd/9)" = "0"
+exec 7<&- 9<&-
+umount merged
+# The removed file must not resolve to the root of the upper layer
+test -z "$(getfattr --absolute-names --only-values -n user.probe upper 2>/dev/null)"
+rm -rf lower upper workdir merged
+
+# ========================================
+# Test 19: st_ino of an open file does not change on unlink, with xino
+# ========================================
+echo "=== Test 19: st_ino of an open, unlinked file with xino=auto ==="
+mkdir -p lower upper workdir merged
+
+# Layers on different file systems, so st_ino comes from file handles
+mount -t tmpfs tmpfs lower
+echo x > upper/f
+echo x > lower/g
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,xino=auto,timeout=0 merged
+
+# An upper file, and a lower file that is copied up by the unlink
+for f in f g; do
+    exec 9<merged/$f
+    ino=$(stat -L -c %i /proc/self/fd/9)
+    rm merged/$f
+    test "$(stat -L -c %i /proc/self/fd/9)" = "$ino"
+    exec 9<&-
+done
+
+umount merged
+umount lower
+rm -rf lower upper workdir merged
+
+# ========================================
+# Test 20: link an open, removed file whose other name was never looked up
+# ========================================
+echo "=== Test 20: link an open, removed file whose other name was never looked up ==="
+mkdir -p lower upper/d1 upper/d2 workdir merged
+
+echo x > upper/d1/a
+ln upper/d1/a upper/d2/b
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,timeout=0 merged
+exec 9<merged/d1/a
+rm merged/d1/a
+# linkat with AT_SYMLINK_FOLLOW on the fd, ln -L would resolve the link text
+python3 -c "import os; os.link('/proc/self/fd/9', 'merged/d1/c', follow_symlinks=True)"
+test "$(cat merged/d1/c)" = "x"
+test "$(stat -c %h merged/d1/c)" = "2"
+test "$(stat -L -c %h /proc/self/fd/9)" = "2"
+exec 9<&-
+
+umount merged
+rm -rf lower upper workdir merged
+
+# ========================================
+# Test 21: link to a copied-up file, looked up again after a forget
+# ========================================
+echo "=== Test 21: link to a copied-up file, looked up again after a forget ==="
+mkdir -p lower/d upper workdir merged
+
+echo x > lower/f
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,timeout=0 merged
+exec 9<merged/f
+# The link copies f up, fd 9 keeps its inode around
+ln merged/f merged/d/l
+# Let the kernel forget d and l, without a remount
+sync
+echo 2 > /proc/sys/vm/drop_caches
+# flock only conflicts on the same inode
+flock -n 9
+if flock -n merged/d/l true; then false; fi
+flock -u 9
+exec 9<&-
+
+umount merged
+rm -rf lower upper workdir merged
+
+# ========================================
+# Test 22: rename between copied-up lower hardlinks after a remount
+# ========================================
+echo "=== Test 22: rename between copied-up lower hardlinks after a remount ==="
+mkdir -p lower/h upper workdir merged
+
+echo x > lower/h/a
+ln lower/h/a lower/h/b
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir merged
+chmod 600 merged/h/a
+echo y > merged/h/b
+umount merged
+
+# a and b are now separate upper files with the same origin
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,timeout=0,static_nlink merged
+# Not mv: both report the st_ino of the origin, so it refuses on its own
+python3 -c "import os; os.rename('merged/h/a', 'merged/h/b')"
+test ! -e merged/h/a
+test "$(cat merged/h/b)" = "x"
+
+umount merged
+rm -rf lower upper workdir merged
+
+# A new link to b is still another file than a
+mkdir -p lower/h upper workdir merged
+
+echo x > lower/h/a
+ln lower/h/a lower/h/b
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir merged
+chmod 600 merged/h/a
+echo y > merged/h/b
+umount merged
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,timeout=0,static_nlink merged
+ln merged/h/b merged/h/c
+python3 -c "import os; os.rename('merged/h/a', 'merged/h/c')"
+test ! -e merged/h/a
+test "$(cat merged/h/c)" = "x"
+test "$(cat merged/h/b)" = "y"
+
+umount merged
+rm -rf lower upper workdir merged
+
+# ========================================
+# Test 23: link an open, removed file to the name of its workdir copy
+# ========================================
+echo "=== Test 23: link an open, removed file to the name of its workdir copy ==="
+mkdir -p lower upper/d1 upper/d2 workdir merged
+
+# The other name keeps a link count the kernel lets linkat use
+echo x > upper/d1/a
+ln upper/d1/a upper/d2/b
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir,timeout=0 merged
+exec 9<merged/d1/a
+rm merged/d1/a
+# The removed file is kept in the workdir, under a numeric name
+n=$(ls workdir/work)
+test "$(echo "$n" | wc -l)" = "1"
+python3 -c "import os, sys; os.link('/proc/self/fd/9', 'merged/' + sys.argv[1], follow_symlinks=True)" "$n"
+ls merged | grep -qx "$n"
+test "$(stat -L -c %h /proc/self/fd/9)" = "2"
+rm "merged/$n"
+test ! -e "upper/$n"
+test "$(stat -L -c %h /proc/self/fd/9)" = "1"
+exec 9<&-
+
+umount merged
+rm -rf lower upper workdir merged
 
 echo "All hard link tests passed!"
