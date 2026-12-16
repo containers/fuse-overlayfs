@@ -115,6 +115,10 @@ pub struct OvlIno {
     /// apart so each path gets its own FUSE inode.  Entry timeout is forced
     /// to zero so the kernel re-LOOKUPs and discovers the independent inode.
     pub underlying_hardlink: bool,
+    /// Nodes unlinked while the kernel still references this inode. They stay
+    /// in the arena, and keep their hidden workdir file, until the inode is
+    /// forgotten so that an open file can still be stat'ed.
+    pub unlinked: Option<NodeId>,
 }
 
 /// Represents a single named entry in the overlay directory tree.
@@ -141,6 +145,10 @@ pub struct OvlNode {
     pub hidden_path: Option<String>,
     /// File descriptor for hidden nodes (moved to workdir).
     pub hidden_dirfd: i32,
+    /// NFS file handle hash taken before the node was hidden, 0 if unused.
+    pub hidden_nfs_fh: u64,
+    /// (ino, dev) on disk of the hidden copy, once it is kept while open.
+    pub hidden_on_disk: Option<InodeKey>,
     /// Hash of the name.
     pub name_hash: u64,
     /// Number of subdirectory links (for st_nlink).
@@ -182,6 +190,8 @@ impl OvlNode {
             name,
             hidden_path: None,
             hidden_dirfd: -1,
+            hidden_nfs_fh: 0,
+            hidden_on_disk: None,
             name_hash,
             n_links: 0,
             mode: if is_dir { libc::S_IFDIR } else { 0 },
@@ -422,6 +432,20 @@ impl InodeTable {
             // different FUSE inode number.  Reusing the old number would let
             // the kernel serve stale icache data (ESTALE / ENOENT).
             // The tombstone is cleaned up when the kernel sends forget().
+            if let Some(kept) = existing_ino.unlinked {
+                // An unlinked file still holds this entry. An upper file is
+                // keyed by its inode on disk, so it is another name of the
+                // kept file only if that one is the same file on disk. Lower
+                // keys and dev 0 (fast_ino_check) can belong to a different
+                // file.
+                let same_file = arena.get(&kept).and_then(|n| n.hidden_on_disk) == Some(key);
+                if is_lower || dev == 0 || !same_file {
+                    return self.register_broken_hardlink(node_id, key, mode);
+                }
+                existing_ino.nodes.insert(node_id);
+                existing_ino.mode = mode;
+                return Some((existing_ino.fuse_ino, key));
+            }
             self.table.remove(&key);
             STAT_INODES.fetch_sub(1, Ordering::Relaxed);
         }
@@ -445,6 +469,7 @@ impl InodeTable {
             mode,
             fuse_ino,
             underlying_hardlink: false,
+            unlinked: None,
         });
 
         STAT_INODES.fetch_add(1, Ordering::Relaxed);
@@ -490,6 +515,7 @@ impl InodeTable {
             mode,
             fuse_ino,
             underlying_hardlink: true,
+            unlinked: None,
         });
         STAT_INODES.fetch_add(1, Ordering::Relaxed);
         self.fuse_map.insert(fuse_ino, synthetic_key);
@@ -539,6 +565,31 @@ impl InodeTable {
         }
     }
 
+    /// Detach an unlinked node from its inode. Returns true if it was the
+    /// last looked up name and the kernel still references the inode: the
+    /// caller must then keep the node in the arena until `forget()` hands it
+    /// back. At most one node is kept per inode table entry.
+    pub fn unlink_node(&mut self, arena: &NodeArena, key: &InodeKey, node_id: NodeId) -> bool {
+        let key = *self.node_map.get(&node_id).unwrap_or(key);
+        let Some(ino) = self.table.get_mut(&key) else {
+            return false;
+        };
+        if !ino.nodes.remove(&node_id)
+            || ino.unlinked.is_some()
+            || ino.lookups.load(Ordering::Relaxed) <= 0
+            || ino.nodes.iter().any(|id| arena.contains_key(id))
+        {
+            return false;
+        }
+        ino.unlinked = Some(node_id);
+        true
+    }
+
+    /// The unlinked node still backing a FUSE inode with no remaining names.
+    pub fn unlinked_node(&self, fuse_ino: u64) -> Option<NodeId> {
+        self.fuse_to_ino(fuse_ino)?.unlinked
+    }
+
     /// Increment the lookup count for a FUSE inode.
     /// Uses atomic operation, safe to call under read lock.
     pub fn inc_lookup(&self, key: &InodeKey) {
@@ -548,37 +599,38 @@ impl InodeTable {
     }
 
     /// Process a FUSE forget: decrement lookup count and free if zero.
-    pub fn forget(&mut self, fuse_ino: u64, nlookup: u64) -> bool {
+    /// Returns the unlinked node of a freed inode, which the caller must drop
+    /// from the arena.
+    pub fn forget(&mut self, fuse_ino: u64, nlookup: u64) -> Option<NodeId> {
         if fuse_ino == u64::from(fuser::INodeNo::ROOT) || fuse_ino == 0 {
-            return false;
+            return None;
         }
 
-        let key = match self.fuse_map.get(&fuse_ino) {
-            Some(k) => *k,
-            None => return false,
-        };
+        let key = *self.fuse_map.get(&fuse_ino)?;
 
         if let Some(ino) = self.table.get_mut(&key) {
             if ino.fuse_ino != fuse_ino {
                 // Stale forget for a recycled inode — just clean up the
                 // fuse_map tombstone left by register().
                 self.fuse_map.remove(&fuse_ino);
-                return true;
+                return None;
             }
             let prev = ino.lookups.fetch_sub(nlookup as i64, Ordering::Relaxed);
             if prev - nlookup as i64 <= 0 {
-                for nid in &ino.nodes {
+                let unlinked = ino.unlinked.take();
+                for nid in ino.nodes.iter().chain(&unlinked) {
                     self.node_map.remove(nid);
                 }
                 STAT_INODES.fetch_sub(1, Ordering::Relaxed);
                 self.fuse_map.remove(&fuse_ino);
                 self.table.remove(&key);
+                return unlinked;
             }
-            true
+            None
         } else {
             // Table entry already removed (recycled inode) — clean up tombstone.
             self.fuse_map.remove(&fuse_ino);
-            true
+            None
         }
     }
 }
@@ -691,7 +743,165 @@ mod tests {
             .unwrap();
 
         table.inc_lookup(&InodeKey { ino: 100, dev: 1 });
-        assert!(table.forget(fuse_ino, 1));
+        assert!(table.forget(fuse_ino, 1).is_none());
+        assert!(table.fuse_to_ino(fuse_ino).is_none());
+    }
+
+    #[test]
+    fn test_unlinked_node_kept_until_forget() {
+        let mut table = InodeTable::new();
+        let mut arena = NodeArena::new();
+        let key = InodeKey { ino: 100, dev: 1 };
+        let node_id = arena.insert(OvlNode::new(b"a".to_vec(), 0, 100, 1, false));
+        let (fuse_ino, _) = table
+            .register(&arena, node_id, 100, 1, 0o100644, false)
+            .unwrap();
+        table.inc_lookup(&key);
+
+        assert!(table.unlink_node(&arena, &key, node_id));
+        assert_eq!(table.unlinked_node(fuse_ino), Some(node_id));
+
+        assert_eq!(table.forget(fuse_ino, 1), Some(node_id));
+        assert!(table.unlinked_node(fuse_ino).is_none());
+    }
+
+    #[test]
+    fn test_unlinked_node_without_lookup_is_released() {
+        let mut table = InodeTable::new();
+        let mut arena = NodeArena::new();
+        let key = InodeKey { ino: 100, dev: 1 };
+        let node_id = arena.insert(OvlNode::new(b"a".to_vec(), 0, 100, 1, false));
+        let (fuse_ino, _) = table
+            .register(&arena, node_id, 100, 1, 0o100644, false)
+            .unwrap();
+
+        assert!(!table.unlink_node(&arena, &key, node_id));
+        assert!(table.unlinked_node(fuse_ino).is_none());
+    }
+
+    #[test]
+    fn test_unlinked_hardlink_kept_only_for_last_name() {
+        let mut table = InodeTable::new();
+        let mut arena = NodeArena::new();
+        let key = InodeKey { ino: 100, dev: 1 };
+        let root_id = arena.insert(OvlNode::new(b"".to_vec(), 0, 1, 1, true));
+        let mut a = OvlNode::new(b"a".to_vec(), 0, 100, 1, false);
+        a.parent = Some(root_id);
+        let a = arena.insert(a);
+        let mut b = OvlNode::new(b"b".to_vec(), 0, 100, 1, false);
+        b.parent = Some(root_id);
+        let b = arena.insert(b);
+        let (fuse_ino, _) = table.register(&arena, a, 100, 1, 0o100644, false).unwrap();
+        table.register(&arena, b, 100, 1, 0o100644, false).unwrap();
+        table.inc_lookup(&key);
+
+        // A remaining name already serves getattr, keeping `a` would only leak.
+        assert!(!table.unlink_node(&arena, &key, a));
+        arena.remove(&a);
+        assert!(table.unlinked_node(fuse_ino).is_none());
+
+        assert!(table.unlink_node(&arena, &key, b));
+        assert_eq!(table.unlinked_node(fuse_ino), Some(b));
+    }
+
+    #[test]
+    fn test_no_file_joins_unlinked_entry() {
+        let mut table = InodeTable::new();
+        let mut arena = NodeArena::new();
+        let key = InodeKey { ino: 100, dev: 0 };
+        let root_id = arena.insert(OvlNode::new(b"".to_vec(), 0, 1, 1, true));
+        let mut a = OvlNode::new(b"a".to_vec(), 1, 100, 0, false);
+        a.parent = Some(root_id);
+        let a = arena.insert(a);
+        let (fuse_a, _) = table.register(&arena, a, 100, 0, 0o100644, true).unwrap();
+        table.inc_lookup(&key);
+        assert!(table.unlink_node(&arena, &key, a));
+
+        // Same key from another lower layer: a different file (fast_ino_check).
+        let mut c = OvlNode::new(b"c".to_vec(), 2, 100, 0, false);
+        c.parent = Some(root_id);
+        let c = arena.insert(c);
+        let (fuse_c, _) = table.register(&arena, c, 100, 0, 0o100644, true).unwrap();
+        assert_ne!(fuse_a, fuse_c);
+        assert_eq!(table.unlinked_node(fuse_a), Some(a));
+
+        // Same for an upper file: with dev 0 the key says nothing about the file.
+        let mut d = OvlNode::new(b"d".to_vec(), 0, 100, 0, false);
+        d.parent = Some(root_id);
+        let d = arena.insert(d);
+        let (fuse_d, _) = table.register(&arena, d, 100, 0, 0o100644, false).unwrap();
+        assert_ne!(fuse_a, fuse_d);
+        assert_ne!(fuse_c, fuse_d);
+        assert_eq!(table.unlinked_node(fuse_a), Some(a));
+    }
+
+    #[test]
+    fn test_upper_alias_joins_unlinked_entry() {
+        let mut table = InodeTable::new();
+        let mut arena = NodeArena::new();
+        let key = InodeKey { ino: 100, dev: 1 };
+        let root_id = arena.insert(OvlNode::new(b"".to_vec(), 0, 1, 1, true));
+        let mut a = OvlNode::new(b"a".to_vec(), 0, 100, 1, false);
+        a.parent = Some(root_id);
+        let a = arena.insert(a);
+        let (fuse_ino, _) = table.register(&arena, a, 100, 1, 0o100644, false).unwrap();
+        table.inc_lookup(&key);
+        assert!(table.unlink_node(&arena, &key, a));
+        // What do_rm records for the kept copy.
+        arena.get_mut(&a).unwrap().hidden_on_disk = Some(key);
+
+        // Another upper name of the same file, looked up after the unlink.
+        let mut b = OvlNode::new(b"b".to_vec(), 0, 100, 1, false);
+        b.parent = Some(root_id);
+        let b = arena.insert(b);
+        let (fuse_b, _) = table.register(&arena, b, 100, 1, 0o100644, false).unwrap();
+        assert_eq!(fuse_ino, fuse_b);
+        table.inc_lookup(&key);
+
+        // `a` stays the only kept node, `b` can go.
+        assert!(!table.unlink_node(&arena, &key, b));
+        assert_eq!(table.unlinked_node(fuse_ino), Some(a));
+        assert_eq!(table.forget(fuse_ino, 2), Some(a));
+    }
+
+    #[test]
+    fn test_other_file_does_not_join_unlinked_entry() {
+        let mut table = InodeTable::new();
+        let mut arena = NodeArena::new();
+        let key = InodeKey { ino: 100, dev: 1 };
+        let root_id = arena.insert(OvlNode::new(b"".to_vec(), 0, 1, 1, true));
+        let mut a = OvlNode::new(b"a".to_vec(), 0, 100, 1, false);
+        a.parent = Some(root_id);
+        let a = arena.insert(a);
+        let (fuse_ino, _) = table.register(&arena, a, 100, 1, 0o100644, false).unwrap();
+        table.inc_lookup(&key);
+        assert!(table.unlink_node(&arena, &key, a));
+        // e.g. a copied-up file that kept the key of its lower file
+        arena.get_mut(&a).unwrap().hidden_on_disk = Some(InodeKey { ino: 200, dev: 1 });
+
+        let mut b = OvlNode::new(b"b".to_vec(), 0, 100, 1, false);
+        b.parent = Some(root_id);
+        let b = arena.insert(b);
+        let (fuse_b, _) = table.register(&arena, b, 100, 1, 0o100644, false).unwrap();
+        assert_ne!(fuse_ino, fuse_b);
+        assert_eq!(table.unlinked_node(fuse_ino), Some(a));
+    }
+
+    #[test]
+    fn test_unregistered_node_does_not_replace_unlinked_node() {
+        let mut table = InodeTable::new();
+        let mut arena = NodeArena::new();
+        let key = InodeKey { ino: 100, dev: 1 };
+        let a = arena.insert(OvlNode::new(b"a".to_vec(), 0, 100, 1, false));
+        let (fuse_ino, _) = table.register(&arena, a, 100, 1, 0o100644, false).unwrap();
+        table.inc_lookup(&key);
+        assert!(table.unlink_node(&arena, &key, a));
+
+        // e.g. loaded by readdir but never looked up by the kernel
+        let b = arena.insert(OvlNode::new(b"b".to_vec(), 0, 100, 1, false));
+        assert!(!table.unlink_node(&arena, &key, b));
+        assert_eq!(table.unlinked_node(fuse_ino), Some(a));
+        assert_eq!(table.forget(fuse_ino, 1), Some(a));
     }
 
     #[test]
