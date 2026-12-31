@@ -88,6 +88,13 @@ fn clear_suid_sgid(fd: RawFd) -> FsResult<()> {
     Ok(())
 }
 
+/// A file that a rename replaces, hard linked into the workdir.
+struct Replaced {
+    node_id: NodeId,
+    hidden_name: String,
+    nfs_fh: u64,
+}
+
 /// The main overlay filesystem state.
 pub struct OverlayFs {
     config: OverlayConfig,
@@ -1556,6 +1563,71 @@ impl OverlayInner {
         Ok(())
     }
 
+    /// Hard link the upper file that a rename is about to replace into the
+    /// workdir. Returns None, leaving the file to be dropped, if there is
+    /// nothing to keep or the upper filesystem cannot link it.
+    fn preserve_replaced(
+        &mut self,
+        node_id: NodeId,
+        dirfd: RawFd,
+        name: &std::ffi::CStr,
+        config: &OverlayConfig,
+    ) -> Option<Replaced> {
+        let node = self.nodes.get(&node_id)?;
+        if node.is_dir() || node.layer_idx != 0 {
+            return None;
+        }
+        let nfs_fh = if config.nfs_filehandles != 0 {
+            let path = self.node_path(node_id);
+            self.layer(0).ok()?.ds.get_nfs_filehandle(&path)
+        } else {
+            0
+        };
+        let hidden_name = format!("{}", self.next_wd_counter());
+        let c_hidden = crate::error::cstr(hidden_name.as_str()).ok()?;
+        crate::sys::fs::linkat(dirfd, name, self.workdir_fd, &c_hidden, 0).ok()?;
+        Some(Replaced {
+            node_id,
+            hidden_name,
+            nfs_fh,
+        })
+    }
+
+    fn discard_replaced(&self, replaced: &Replaced) {
+        if let Ok(name) = crate::error::cstr(replaced.hidden_name.as_str()) {
+            let _ = crate::sys::fs::unlinkat(self.workdir_fd, &name, 0);
+        }
+    }
+
+    /// Forget the name of a replaced node, keeping the node while its inode is
+    /// still referenced, as do_rm does.
+    fn drop_replaced(&mut self, node_id: NodeId, replaced: Option<Replaced>) {
+        let Some(node) = self.nodes.get_mut(&node_id) else {
+            return;
+        };
+        let key = InodeKey {
+            ino: node.tmp_ino,
+            dev: node.tmp_dev,
+        };
+        let Some(replaced) = replaced.filter(|r| r.node_id == node_id) else {
+            self.inodes.remove_node_id(&key, node_id);
+            self.nodes.remove(&node_id);
+            return;
+        };
+        node.hidden_dirfd = self.workdir_fd;
+        node.hidden_path = Some(replaced.hidden_name);
+        node.hidden_nfs_fh = replaced.nfs_fh;
+        node.hidden = true;
+        node.do_unlink = true;
+        node.parent = None;
+        if self.inodes.unlink_node(&self.nodes, &key, node_id) {
+            self.track_hidden_link(node_id);
+        } else {
+            // Dropping the node also removes the link in the workdir.
+            self.nodes.remove(&node_id);
+        }
+    }
+
     /// Count the hidden copy of an unlinked node that is kept while open.
     fn track_hidden_link(&mut self, node_id: NodeId) {
         let Some(node) = self.nodes.get_mut(&node_id) else {
@@ -2687,12 +2759,25 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
+        // Keep a replaced upper file reachable for whoever still has it open.
+        let replaced = if flags & 2 == 0 {
+            inner
+                .do_lookup_file(newparent, Some(newname_bytes), &self.config)
+                .filter(|id| !inner.is_whiteout_or_missing(id))
+                .and_then(|id| inner.preserve_replaced(id, dst_dirfd, &c_new, &self.config))
+        } else {
+            None
+        };
+
         let rename_result = if flags != 0 {
             crate::sys::fs::renameat2(src_dirfd, &c_old, dst_dirfd, &c_new, flags)
         } else {
             crate::sys::fs::renameat(src_dirfd, &c_old, dst_dirfd, &c_new)
         };
         if let Err(e) = rename_result {
+            if let Some(replaced) = &replaced {
+                inner.discard_replaced(replaced);
+            }
             reply.error(Errno::from_i32(e.0));
             return;
         }
@@ -2774,17 +2859,10 @@ impl Filesystem for OverlayFs {
             if let Some(dst_id) = inner.do_lookup_file(newparent, Some(newname_bytes), &self.config)
                 && !inner.is_whiteout_or_missing(&dst_id)
             {
-                if let Some(node) = inner.nodes.get(&dst_id) {
-                    let key = InodeKey {
-                        ino: node.tmp_ino,
-                        dev: node.tmp_dev,
-                    };
-                    inner.inodes.remove_node_id(&key, dst_id);
-                }
                 if let Some(p) = inner.nodes.get_mut(&dparent_id) {
                     p.remove_child(newname_bytes);
                 }
-                inner.nodes.remove(&dst_id);
+                inner.drop_replaced(dst_id, replaced);
             }
 
             let removed = inner

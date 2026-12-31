@@ -19,6 +19,20 @@ def unlink(run, path):
     run.step("unlink(f)", lambda: os.unlink(path))
 
 
+def replace(run, path):
+    run.step("create new 'other'", lambda: write(run.path("new"), b"other"))
+    run.step("rename(new, f)", lambda: os.rename(run.path("new"), path))
+
+
+def replaced_while_read_only(run):
+    path = run.path("lower-readonly")
+    fd = run.step("r=open(f,RDONLY), f in lower",
+                  lambda: os.open(path, os.O_RDONLY))
+    replace(run, path)
+    run.state("stat+read r (old ino)", fd, "4b 644 n0 a×4")
+    run.step("close(r)", lambda: os.close(fd))
+
+
 def open_then_remove(remove, origin):
     def case(run):
         path = run.path(f"{origin}-{remove.__name__}")
@@ -52,10 +66,17 @@ def open_then_remove(remove, origin):
 
 CASES = {
     f"open, {remove.__name__}, use fd ({origin})": open_then_remove(remove, origin)
-    for remove in (unlink,)
+    for remove in (unlink, replace)
     for origin in ORIGINS
 }
-SEEDED = ["lower-unlink"]
+CASES["read-only lower file replaced by rename"] = replaced_while_read_only
+SEEDED = ["lower-unlink", "lower-replace", "lower-readonly"]
+
+
+def known(name, flags):
+    # never copied up, so there is no upper file to keep
+    return name == "read-only lower file replaced by rename"
+
 
 if __name__ == "__main__":
-    main(seed, CASES)
+    main(seed, CASES, known)
