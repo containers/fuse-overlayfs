@@ -1604,6 +1604,20 @@ impl OverlayInner {
         Ok(node_id)
     }
 
+    /// The workdir directory and name of an unlinked node's hidden copy.
+    fn hidden_location(&self, node_id: NodeId) -> FsResult<Option<(RawFd, Vec<u8>)>> {
+        let node = self.nodes.get(&node_id).ok_or(FsError(libc::ENOENT))?;
+        if !node.hidden {
+            return Ok(None);
+        }
+        match node.hidden_path.as_deref() {
+            Some(name) if node.layer_idx == 0 => {
+                Ok(Some((node.hidden_dirfd, name.as_bytes().to_vec())))
+            }
+            _ => Err(FsError(libc::ENOENT)),
+        }
+    }
+
     /// Resolve a FUSE inode to a NodeId for write operations (no whiteout check).
     fn resolve_node_for_write(&mut self, ino: u64) -> FsResult<NodeId> {
         self.lookup_node_id(ino).ok_or(FsError(libc::ENOENT))
@@ -1912,7 +1926,12 @@ impl Filesystem for OverlayFs {
         debug!("setattr(ino={})", ino);
         let mut inner = self.inner.write();
 
-        let node_id = match inner.resolve_node(ino) {
+        // An open file whose last name was removed is only kept as the
+        // unlinked node of its inode, as getattr finds it.
+        let resolved = inner
+            .resolve_node(ino)
+            .or_else(|e| inner.inodes.unlinked_node(ino).ok_or(e));
+        let node_id = match resolved {
             Ok(id) => id,
             Err(e) => {
                 reply.error(Errno::from_i32(e.0));
@@ -1920,12 +1939,22 @@ impl Filesystem for OverlayFs {
             }
         };
 
-        if let Err(e) = inner.get_node_up(node_id) {
+        let hidden = match inner.hidden_location(node_id) {
+            Ok(v) => v,
+            Err(e) => {
+                reply.error(Errno::from_i32(e.0));
+                return;
+            }
+        };
+        // An unlinked node is already in the upper layer, and its old path
+        // may name another file by now.
+        if hidden.is_none()
+            && let Err(e) = inner.get_node_up(node_id)
+        {
             reply.error(Errno::from_i32(e.0));
             return;
         }
 
-        let path = inner.node_path(node_id);
         let (_node, layer) = match inner.node_and_layer(node_id) {
             Ok(v) => v,
             Err(e) => {
@@ -1933,6 +1962,11 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
+
+        // Where to find the file for operations that have no usable fd.
+        let is_hidden = hidden.is_some();
+        let (root_fd, path) =
+            hidden.unwrap_or_else(|| (layer.ds.root_fd(), inner.node_path(node_id)));
 
         // Get fd from file handle, or safely open the file by path.
         // We always use fd-based operations to avoid symlink traversal in path components.
@@ -1945,7 +1979,12 @@ impl Filesystem for OverlayFs {
                 } else {
                     libc::O_RDONLY
                 };
-            match layer.ds.openat(&path, open_flags, 0) {
+            let opened = if is_hidden {
+                crate::sys::openat2::safe_openat(root_fd, &path, open_flags, 0)
+            } else {
+                layer.ds.openat(&path, open_flags, 0)
+            };
+            match opened {
                 Ok(fd) => Some(fd),
                 // A path-based truncate would follow a trailing symlink.
                 Err(e) if size.is_some() => {
@@ -2009,7 +2048,7 @@ impl Filesystem for OverlayFs {
                 crate::sys::fs::futimens(fd, &times)
             } else {
                 // Safely resolve parent for path-based fallback
-                match safe_parent(layer.ds.root_fd(), &path) {
+                match safe_parent(root_fd, &path) {
                     Ok((_guard, dirfd, c_name)) => {
                         crate::sys::fs::utimensat(dirfd, &c_name, &times, libc::AT_SYMLINK_NOFOLLOW)
                     }
@@ -2031,6 +2070,12 @@ impl Filesystem for OverlayFs {
             // Get current stat to fill in unchanged fields
             let current_st = if fd >= 0 {
                 crate::sys::fs::fstat(fd)
+            } else if is_hidden {
+                std::ffi::CString::new(path.clone())
+                    .map_err(|_| FsError(libc::EINVAL))
+                    .and_then(|name| {
+                        crate::sys::fs::fstatat(root_fd, &name, libc::AT_SYMLINK_NOFOLLOW)
+                    })
             } else {
                 layer.ds.statat(&path, libc::AT_SYMLINK_NOFOLLOW, 0xfff)
             };
@@ -2071,8 +2116,7 @@ impl Filesystem for OverlayFs {
                     let result = if fd >= 0 {
                         sxattr::fsetxattr(fd, xattr_name, override_val.as_bytes(), 0)
                     } else {
-                        let full_path =
-                            crate::sys::openat2::proc_fd_path(inner.layers[0].ds.root_fd(), &path);
+                        let full_path = crate::sys::openat2::proc_fd_path(root_fd, &path);
                         sxattr::lsetxattr(&full_path, xattr_name, override_val.as_bytes(), 0)
                     };
                     if let Err(e) = result {
@@ -2090,7 +2134,7 @@ impl Filesystem for OverlayFs {
                 let result = if fd >= 0 {
                     crate::sys::fs::fchmod(fd, new_mode)
                 } else {
-                    match safe_parent(layer.ds.root_fd(), &path) {
+                    match safe_parent(root_fd, &path) {
                         // Never follow a symlink in the final component: the
                         // path may have been replaced in the upper layer since
                         // the O_NOFOLLOW open above failed.
@@ -2119,7 +2163,7 @@ impl Filesystem for OverlayFs {
                 let result = if fd >= 0 {
                     crate::sys::fs::fchown(fd, new_uid, new_gid)
                 } else {
-                    match safe_parent(layer.ds.root_fd(), &path) {
+                    match safe_parent(root_fd, &path) {
                         Ok((_guard, dirfd, c_name)) => crate::sys::fs::fchownat(
                             dirfd,
                             &c_name,
