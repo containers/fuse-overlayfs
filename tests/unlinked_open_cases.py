@@ -50,16 +50,27 @@ def open_then_remove(remove, origin):
         run.step("mtime(fd)", lambda: os.fstat(fd).st_mtime, "1",
                  lambda t: str(int(t)))
         run.state("stat+read fd", fd, "3b 600 n0 baa")
-        if remove is unlink and origin == "upper":
+        if remove is unlink:
             run.step("create f 'other' (name reused)",
                      lambda: write(path, b"other"))
         run.step("ftruncate(fd,1)", lambda: os.ftruncate(fd, 1))
         run.step("fchmod(fd,400)", lambda: os.fchmod(fd, 0o400))
-        if remove is not unlink or origin == "upper":
-            run.state("stat+read f (other ino, untouched)", path,
-                      "5b 644 n1 other")
+        run.state("stat+read f (other ino, untouched)", path, "5b 644 n1 other")
         run.state("stat+read fd (old ino)", fd, "1b 400 n0 b")
         run.step("close(fd)", lambda: os.close(fd))
+
+    return case
+
+
+def recreate(flags, names):
+    def case(run):
+        path = run.path(f"recreate-{flags}")
+        run.step("unlink(f), f in lower -> whiteout", lambda: os.unlink(path))
+        fd = run.step(f"fd=open(f,{names}), mode 644",
+                      lambda: os.open(path, flags | os.O_CREAT, 0o644))
+        run.step("write(fd,'new')", lambda: os.write(fd, b"new"), "3", str)
+        run.step("close(fd)", lambda: os.close(fd))
+        run.state("stat+read f", path, "3b 644 n1 new")
 
     return case
 
@@ -69,8 +80,17 @@ CASES = {
     for remove in (unlink, replace)
     for origin in ORIGINS
 }
+RECREATE = {
+    os.O_WRONLY: "WRONLY|CREAT",
+    os.O_RDWR: "RDWR|CREAT",
+    os.O_WRONLY | os.O_EXCL: "WRONLY|CREAT|EXCL",
+}
+CASES.update(
+    {f"create over a whiteout, {n}": recreate(f, n) for f, n in RECREATE.items()}
+)
 CASES["read-only lower file replaced by rename"] = replaced_while_read_only
 SEEDED = ["lower-unlink", "lower-replace", "lower-readonly"]
+SEEDED += [f"recreate-{f}" for f in RECREATE]
 
 
 def known(name, flags):

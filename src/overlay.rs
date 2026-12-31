@@ -3613,7 +3613,8 @@ impl Filesystem for OverlayFs {
             let _ = whiteout::delete_whiteout(upper_fd, Some(dst_dirfd), &pnode_path, name_bytes);
             match inner.layers[0].ds.openat(
                 &child_path,
-                (open_flags & !libc::O_CREAT) | libc::O_RDWR,
+                // Replace the access mode: O_WRONLY | O_RDWR allows neither.
+                (open_flags & !(libc::O_CREAT | libc::O_ACCMODE)) | libc::O_RDWR,
                 mode,
             ) {
                 Ok(f) => f,
