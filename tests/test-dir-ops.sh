@@ -458,4 +458,34 @@ test ! -e merged/P/d/X
 umount merged
 rm -rf upper lower1 lower2 workdir merged
 
+# ========================================
+# Test 21: Remove an entry that replaced a lower one
+# ========================================
+echo "=== Test 21: Remove an entry that replaced a lower one ==="
+mkdir -p lower/sub/d lower/d upper workdir merged merged2
+touch lower/d/old lower/f lower/sub/d/old lower/sub/f
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir merged
+for p in merged merged/sub; do
+    rm -r $p/d $p/f
+    mkdir $p/d
+    touch $p/f $p/only_upper
+    rmdir $p/d
+    rm $p/f $p/only_upper
+    test ! -e $p/d
+    test ! -e $p/f
+done
+umount merged
+
+# A name that no lower layer has needs no whiteout.
+test -z "$(find upper -name '*only_upper*')"
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir merged2
+for p in merged2 merged2/sub; do
+    test ! -e $p/d
+    test ! -e $p/f
+done
+umount merged2
+rm -rf lower upper workdir merged merged2
+
 echo "All directory operation tests passed!"

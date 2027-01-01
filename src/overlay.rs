@@ -638,6 +638,49 @@ impl OverlayInner {
             && libc::minor(st.st_rdev) == 0
     }
 
+    /// Check if a layer below the upper one has an entry with this name, so it
+    /// shows through once the upper entry is gone.
+    fn lower_has_entry(&self, parent_id: NodeId, name: &[u8]) -> FsResult<bool> {
+        let last_layer_idx = self.dir_last_layer(parent_id).unwrap_or(0);
+        let parent_path = self.node_path(parent_id);
+        let path = Self::child_path(&parent_path, name);
+
+        for layer_idx in 1..=last_layer_idx {
+            if self.is_wh_file(layer_idx, &parent_path, name) {
+                return Ok(false);
+            }
+            match self.layers[layer_idx].ds.statat(
+                &path,
+                libc::AT_SYMLINK_NOFOLLOW,
+                sstatx::STATX_TYPE,
+            ) {
+                Ok(st) => return Ok(!Self::is_chardev_whiteout(&st)),
+                Err(FsError(libc::ENOENT | libc::ENOTDIR | libc::ENAMETOOLONG | libc::EACCES)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Make an upper-only directory opaque before it takes a name that a lower
+    /// layer has, so it does not merge with the lower one after a remount.
+    fn make_opaque_for(&self, node_id: NodeId, parent_id: NodeId, name: &[u8]) -> FsResult<()> {
+        let upper_only_dir = self
+            .nodes
+            .get(&node_id)
+            .is_some_and(|n| n.is_dir() && n.last_layer_idx == 0);
+        if !upper_only_dir || !self.lower_has_entry(parent_id, name)? {
+            return Ok(());
+        }
+        let fd = crate::sys::openat2::safe_openat(
+            self.upper()?.ds.root_fd(),
+            &self.node_path(node_id),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            0,
+        )?;
+        whiteout::set_fd_opaque(fd.as_raw_fd())
+    }
+
     /// Look up a node by FUSE inode number. Returns the NodeId.
     fn lookup_node_id(&self, ino: u64) -> Option<NodeId> {
         if ino == u64::from(INodeNo::ROOT) {
@@ -1488,14 +1531,10 @@ impl OverlayInner {
             let parent_id = node.parent;
 
             let needs_whiteout = last_layer_idx > 0
-                || parent_id
-                    .map(|pid| {
-                        self.nodes
-                            .get(&pid)
-                            .map(|p| p.last_layer_idx > 0)
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false);
+                || match parent_id {
+                    Some(pid) => self.lower_has_entry(pid, &node_name)?,
+                    None => false,
+                };
 
             // Safely resolve the source path's parent to avoid symlink traversal
             let (_src_guard, src_dirfd, c_name) = safe_parent(upper_fd, &node_path)?;
@@ -2617,6 +2656,35 @@ impl Filesystem for OverlayFs {
             }
         }
 
+        // An entry that replaced a lower one has last_layer_idx == 0, but its
+        // name still needs a whiteout.
+        let src_last_layer = inner.nodes.get(&src_id).map_or(0, |n| n.last_layer_idx);
+        let src_needs_whiteout = if flags & 2 != 0 {
+            false
+        } else if src_last_layer > 0 {
+            true
+        } else {
+            match inner.lower_has_entry(sparent_id, name_bytes) {
+                Ok(found) => found,
+                Err(e) => {
+                    reply.error(Errno::from_i32(e.0));
+                    return;
+                }
+            }
+        };
+
+        let mut opaque_result = inner.make_opaque_for(src_id, dparent_id, newname_bytes);
+        if flags & 2 != 0
+            && opaque_result.is_ok()
+            && let Some(dst_id) = inner.do_lookup_file(newparent, Some(newname_bytes), &self.config)
+        {
+            opaque_result = inner.make_opaque_for(dst_id, sparent_id, name_bytes);
+        }
+        if let Err(e) = opaque_result {
+            reply.error(Errno::from_i32(e.0));
+            return;
+        }
+
         // If the source is a directory, remove any whiteout at the destination
         // so that renameat() doesn't fail with ENOTDIR.
         let src_is_dir = inner
@@ -2652,11 +2720,6 @@ impl Filesystem for OverlayFs {
             reply.error(Errno::from_i32(e.0));
             return;
         }
-
-        let src_last_layer = match inner.nodes.get(&src_id) {
-            Some(n) => n.last_layer_idx,
-            None => 0,
-        };
 
         if let Some(p) = inner.nodes.get_mut(&sparent_id) {
             p.mark_unloaded();
@@ -2759,7 +2822,7 @@ impl Filesystem for OverlayFs {
             }
         }
 
-        if flags & 2 == 0 && src_last_layer > 0 {
+        if src_needs_whiteout {
             let sparent_path = inner.node_path(sparent_id);
             let _ = whiteout::create_whiteout(upper_fd, &sparent_path, name_bytes, inner.can_mknod);
         }
