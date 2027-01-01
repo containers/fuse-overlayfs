@@ -415,7 +415,10 @@ pub fn copyup(
     // Copy data
     #[allow(clippy::unnecessary_cast)]
     let size = st.st_size as i64;
-    copy_data(sfd.as_raw_fd(), dfd.as_raw_fd(), size)?;
+    if let Err(e) = copy_data(sfd.as_raw_fd(), dfd.as_raw_fd(), size) {
+        let _ = crate::sys::fs::unlinkat(workdir_fd, &c_wd_name, 0);
+        return Err(e);
+    }
 
     // Set timestamps
     let _ = crate::sys::fs::futimens(dfd.as_raw_fd(), &stat_times(&st));

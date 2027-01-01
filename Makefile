@@ -12,6 +12,8 @@ BINARY = target/release/fuse-overlayfs
 # Integration test scripts (require root + FUSE)
 INTEGRATION_TESTS = \
 	tests/test-copyup.sh \
+	tests/test-unlinked-open.sh \
+	tests/test-copyup-enospc.sh \
 	tests/test-dir-ops.sh \
 	tests/test-hardlinks.sh \
 	tests/test-readonly.sh \
