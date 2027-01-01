@@ -883,6 +883,46 @@ is_directory_opaque (struct ovl_layer *l, const char *path)
   return b[0] == 'y' ? 1 : 0;
 }
 
+/* Check if a lower layer merged into PARENT has an entry with this name, so that
+   it shows through once the entry on the upper layer is gone.  */
+static int
+lower_has_entry (struct ovl_data *lo, struct ovl_node *parent, const char *name)
+{
+  char path[PATH_MAX];
+  char whiteout_path[PATH_MAX];
+  struct ovl_layer *l;
+
+  if (parent->last_layer == get_upper_layer (lo))
+    return 0;
+
+  strconcat3 (path, PATH_MAX, parent->path, "/", name);
+  strconcat3 (whiteout_path, PATH_MAX, parent->path, "/.wh.", name);
+
+  for (l = get_lower_layers (lo); l; l = l->next)
+    {
+      struct stat st;
+
+      if (l->ds->file_exists (l, whiteout_path) == 0)
+        return 0;
+      if (errno != ENOENT && errno != ENOTDIR && errno != ENAMETOOLONG && errno != EACCES)
+        return -1;
+
+      if (l->ds->statat (l, path, &st, AT_SYMLINK_NOFOLLOW, STATX_TYPE | STATX_MODE) == 0)
+        {
+          bool whiteout = (st.st_mode & S_IFMT) == S_IFCHR && major (st.st_rdev) == 0 && minor (st.st_rdev) == 0;
+
+          return whiteout ? 0 : 1;
+        }
+      if (errno != ENOENT && errno != ENOTDIR && errno != ENAMETOOLONG && errno != EACCES)
+        return -1;
+
+      if (l == parent->last_layer)
+        break;
+    }
+
+  return 0;
+}
+
 static int
 create_whiteout (struct ovl_data *lo, struct ovl_node *parent, const char *name, bool skip_mknod, bool force_create)
 {
@@ -1316,6 +1356,15 @@ hide_node (struct ovl_data *lo, struct ovl_node *node, bool unlink_src)
             return ret;
           if (ret)
             needs_whiteout = true;
+        }
+
+      /* A node that was moved over a lower one exists only on the upper layer.  */
+      if (! needs_whiteout && node->parent)
+        {
+          ret = lower_has_entry (lo, node->parent, node->name);
+          if (ret < 0)
+            goto fail;
+          needs_whiteout = ret > 0;
         }
 
       // if the parent directory is opaque, there's no need to put a whiteout in it.
@@ -5193,6 +5242,7 @@ ovl_rename_direct (fuse_req_t req, fuse_ino_t parent, const char *name,
   cleanup_close int destfd = -1;
   struct ovl_node key;
   bool destnode_is_whiteout = false;
+  bool src_needs_whiteout;
 
   pnode = do_lookup_file (lo, parent, NULL);
   if (pnode == NULL || pnode->whiteout)
@@ -5251,6 +5301,17 @@ ovl_rename_direct (fuse_req_t req, fuse_ino_t parent, const char *name,
   node = get_node_up (lo, node);
   if (node == NULL)
     goto error;
+
+  /* A node that replaced a lower one exists only on the upper layer, but its
+     old name still needs a whiteout.  */
+  src_needs_whiteout = (node->last_layer != get_upper_layer (lo));
+  if (! src_needs_whiteout)
+    {
+      ret = lower_has_entry (lo, pnode, name);
+      if (ret < 0)
+        goto error;
+      src_needs_whiteout = ret > 0;
+    }
 
   /* If NOREPLACE flag is given, check if we should throw an error now.
      If not, just remove the flag as it might cause problems with replacing whiteouts later.  */
@@ -5327,8 +5388,6 @@ ovl_rename_direct (fuse_req_t req, fuse_ino_t parent, const char *name,
         goto error;
       unlinkat (destfd, newname, 0);
     }
-
-  bool src_needs_whiteout = (node->last_layer != get_upper_layer (lo));
 
   if (src_needs_whiteout)
     {
