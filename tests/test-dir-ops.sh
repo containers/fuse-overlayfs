@@ -376,4 +376,33 @@ test "$(cat merged/P/d/X)" = "replacement"
 umount merged
 rm -rf lower upper workdir merged
 
+# ========================================
+# Test 17: Remove a file that was moved over a lower one
+# ========================================
+echo "=== Test 17: Remove a file that was moved over a lower one ==="
+mkdir -p lower/sub upper workdir merged merged2
+echo "old" > lower/f
+echo "old" > lower/sub/f
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir merged
+for p in merged merged/sub; do
+    echo "new" > $p/tmpfile
+    mv $p/tmpfile $p/f
+    rm $p/f
+    test ! -e $p/f
+    touch $p/only_upper
+    rm $p/only_upper
+done
+umount merged
+
+# A name that no lower layer has needs no whiteout.
+test -z "$(find upper -name '*tmpfile*' -o -name '*only_upper*')"
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir merged2
+test ! -e merged2/f
+test ! -e merged2/sub/f
+
+umount merged2
+rm -rf lower upper workdir merged merged2
+
 echo "All directory operation tests passed!"
