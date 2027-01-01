@@ -262,4 +262,95 @@ grep new_content merged/recreate
 umount merged
 rm -rf lower upper workdir merged
 
+# ========================================
+# Test 11: Rename an entry that replaced a lower one
+# ========================================
+echo "=== Test 11: Rename an entry that replaced a lower one ==="
+mkdir -p lower1/sub/d lower2/d upper workdir merged merged2 merged3
+echo "old" > lower1/sub/d/old
+echo "old" > lower2/d/old
+echo "old" > lower1/sub/f
+echo "old" > lower2/f
+
+fuse-overlayfs -o lowerdir=lower1:lower2,upperdir=upper,workdir=workdir merged
+
+# The new entries do not merge with the lower ones, so they only exist on
+# the upper layer.  Renaming them must still hide the lower entries.
+for p in merged merged/sub; do
+    rm -r $p/d $p/f
+    mkdir $p/d
+    echo "new" > $p/d/new
+    echo "new" > $p/f
+done
+
+# f is renamed in the mount that created it, d after a remount.
+mv merged/f merged/f2
+mv merged/sub/f merged/sub/f2
+umount merged
+fuse-overlayfs -o lowerdir=lower1:lower2,upperdir=upper,workdir=workdir merged2
+mv merged2/d merged2/d2
+mv merged2/sub/d merged2/sub/d2
+
+check_replaced() {
+    for p in $1 $1/sub; do
+        test ! -e $p/d
+        test ! -e $p/f
+        test "$(ls $p/d2)" = new
+        grep new $p/f2
+    done
+}
+check_replaced merged2
+umount merged2
+fuse-overlayfs -o lowerdir=lower1:lower2,upperdir=upper,workdir=workdir merged3
+check_replaced merged3
+
+umount merged3
+rm -rf lower1 lower2 upper workdir merged merged2 merged3
+
+# ========================================
+# Test 12: Rename of an upper-only name leaves no whiteout
+# ========================================
+echo "=== Test 12: Rename of an upper-only name leaves no whiteout ==="
+mkdir -p lower1 lower2/sub upper workdir merged
+
+fuse-overlayfs -o lowerdir=lower1:lower2,upperdir=upper,workdir=workdir merged
+
+echo "data" > merged/tmpfile
+mv merged/tmpfile merged/file
+mkdir merged/sub/tmpdir
+mv merged/sub/tmpdir merged/sub/dir
+umount merged
+test "$(ls -A upper)" = "$(printf 'file\nsub')"
+test "$(ls -A upper/sub)" = dir
+
+rm -rf lower1 lower2 upper workdir merged
+
+# ========================================
+# Test 13: Rename a directory onto a name that a lower layer has
+# ========================================
+echo "=== Test 13: Rename a directory onto a lower name ==="
+mkdir -p lower/sub/d lower/d lower/sub/x lower/x upper workdir merged merged2
+touch lower/d/old lower/sub/d/old lower/x/old lower/sub/x/old
+
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir merged
+mkdir merged/tmp
+for p in merged merged/sub; do
+    rm -r $p/d $p/x
+    mkdir merged/tmp/new merged/tmp/swap $p/x
+    touch merged/tmp/new/new merged/tmp/swap/swap
+    mv -T merged/tmp/new $p/d
+    ./rename_helper merged/tmp/swap $p/x exchange
+    rmdir merged/tmp/swap
+done
+umount merged
+
+# The directories must not merge with the lower ones after a remount.
+fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir merged2
+for p in merged2 merged2/sub; do
+    test "$(ls $p/d)" = new
+    test "$(ls $p/x)" = swap
+done
+umount merged2
+rm -rf lower upper workdir merged merged2
+
 echo "All rename tests passed!"
